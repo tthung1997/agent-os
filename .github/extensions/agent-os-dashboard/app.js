@@ -3,6 +3,10 @@ import { OperationKeyRegistry } from "./operation-keys.js";
 const app = document.querySelector("#app");
 const token = document.querySelector('meta[name="agent-os-token"]').content;
 const operationKeys = new OperationKeyRegistry();
+const DEFAULT_SPLIT = 58;
+const MIN_SPLIT = 30;
+const MAX_SPLIT = 70;
+let splitDrag = null;
 
 const STATUS = {
   suggested: ["Suggested", "○"],
@@ -29,12 +33,27 @@ const GROUPS = [
   ["Completed", ["done", "denied", "cancelled"]],
 ];
 
+const GROUP_PHASES = {
+  Proposed: "proposed",
+  Running: "running",
+  Review: "review",
+  Attention: "attention",
+  Completed: "complete",
+};
+
 let state = null;
 let selectedId = null;
 let editing = false;
 let pending = false;
 let message = null;
 let filters = { query: "", project: "all" };
+
+applySplit(
+  Number(
+    document.querySelector('meta[name="agent-os-split"]')?.content ??
+      DEFAULT_SPLIT,
+  ),
+);
 
 const escapeHtml = (value) =>
   String(value ?? "")
@@ -62,11 +81,66 @@ const safeHttpsUrl = (value) => {
   }
 };
 
+function applyTheme(theme) {
+  const normalized = ["system", "light", "dark"].includes(theme)
+    ? theme
+    : "system";
+  document.documentElement.dataset.aosTheme = normalized;
+}
+
+function normalizeSplit(value) {
+  const numeric =
+    typeof value === "string" ? Number.parseFloat(value) : Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_SPLIT;
+  return Math.round(
+    Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, numeric)) * 10,
+  ) / 10;
+}
+
+function applySplit(value) {
+  const splitPercent = normalizeSplit(value);
+  document.documentElement.style.setProperty(
+    "--aos-list-pane",
+    `${splitPercent}%`,
+  );
+  document
+    .querySelector(".workspace")
+    ?.style.setProperty("--aos-list-pane", `${splitPercent}%`);
+  const splitter = document.querySelector("#workspace-splitter");
+  splitter?.setAttribute("aria-valuenow", String(splitPercent));
+  return splitPercent;
+}
+
+function splitFromPointer(clientX, rect) {
+  const raw = ((clientX - rect.left) / rect.width) * 100;
+  const minimum = Math.max(MIN_SPLIT, (340 / rect.width) * 100);
+  const maximum = Math.min(
+    MAX_SPLIT,
+    ((rect.width - 345) / rect.width) * 100,
+  );
+  return normalizeSplit(Math.min(maximum, Math.max(minimum, raw)));
+}
+
 const statusMarkup = (status) => {
   const [label, symbol] = STATUS[status] ?? [status, "?"];
-  const attention = ["blocked", "stale", "needs_human"].includes(status);
-  return `<span class="status${attention ? " attention" : ""}"><span aria-hidden="true">${symbol}</span>${escapeHtml(label)}</span>`;
+  const phase = phaseForStatus(status);
+  return `<span class="status phase-${phase}"><span aria-hidden="true">${symbol}</span>${escapeHtml(label)}</span>`;
 };
+
+function phaseForStatus(status) {
+  if (["suggested", "approved"].includes(status)) return "proposed";
+  if (["dispatching", "in_progress", "dev_fixing"].includes(status)) {
+    return "running";
+  }
+  if (["manager_review", "human_review", "merging"].includes(status)) {
+    return "review";
+  }
+  if (["blocked", "stale", "needs_human"].includes(status)) {
+    return "attention";
+  }
+  if (status === "done") return "complete";
+  return "neutral";
+}
 
 async function fetchState() {
   const response = await fetch("/api/state", {
@@ -74,6 +148,8 @@ async function fetchState() {
   });
   const body = await response.json();
   if (!response.ok) throw new Error(body.error?.message ?? "Unable to load state.");
+  applyTheme(body.preferences?.theme);
+  applySplit(body.preferences?.splitPercent);
   state = body;
   if (
     selectedId &&
@@ -82,7 +158,7 @@ async function fetchState() {
   ) {
     selectedId = null;
   }
-  render();
+  if (!splitDrag) render();
 }
 
 async function mutate(action, input = {}) {
@@ -128,10 +204,23 @@ async function mutate(action, input = {}) {
       throw new Error(body.error?.message ?? "Action failed.");
     }
     operationKeys.clear(action, input);
-    message = { type: "success", text: "Saved. Manager wake-up requested." };
+    message = {
+      type: "success",
+      text:
+        action === "set_theme"
+          ? "Theme preference saved."
+          : action === "set_split"
+            ? "Layout preference saved."
+          : "Saved. Manager wake-up requested.",
+    };
     await fetchState();
     return body;
   } catch (error) {
+    if (action === "set_theme") {
+      applyTheme(state?.preferences?.theme);
+    } else if (action === "set_split") {
+      applySplit(state?.preferences?.splitPercent);
+    }
     message = { type: "error", text: error.message };
     render();
     return null;
@@ -166,23 +255,23 @@ function summaryMarkup() {
     ["blocked", "stale", "needs_human"].includes(task.status),
   ).length;
   return `<div class="summary" aria-label="Task summary">
-    <span><strong>${active}</strong> running</span>
-    <span><strong>${review}</strong> in review</span>
-    <span><strong>${attention}</strong> need attention</span>
-    <span><strong>${state.dispatchPlan.ready.length}</strong> dispatchable</span>
+    <span class="summary-running"><strong>${active}</strong> running</span>
+    <span class="summary-review"><strong>${review}</strong> in review</span>
+    <span class="summary-attention"><strong>${attention}</strong> need attention</span>
+    <span class="summary-ready"><strong>${state.dispatchPlan.ready.length}</strong> dispatchable</span>
     <span>Updated ${escapeHtml(formatDate(state.generatedAt))}</span>
   </div>`;
 }
 
 function taskRow(task) {
   const [, symbol] = STATUS[task.status] ?? ["Unknown", "?"];
-  const attention = ["blocked", "stale", "needs_human"].includes(task.status);
+  const phase = phaseForStatus(task.status);
   const dependencyText = task.dependencies.length
     ? ` · ${task.dependencies.length} ${task.dependencies.length === 1 ? "dependency" : "dependencies"}`
     : "";
   return `<li>
-    <button class="task-row" type="button" data-command="select" data-task-id="${escapeHtml(task.id)}" aria-current="${task.id === selectedId}">
-      <span class="state-symbol${attention ? " attention" : ""}" aria-hidden="true">${symbol}</span>
+    <button class="task-row" type="button" data-phase="${phase}" data-command="select" data-task-id="${escapeHtml(task.id)}" aria-current="${task.id === selectedId}">
+      <span class="state-symbol phase-${phase}" aria-hidden="true">${symbol}</span>
       <span>
         <span class="task-title">${escapeHtml(task.title)}</span>
         <span class="task-meta">${escapeHtml(task.target_project_name)} · ${escapeHtml(STATUS[task.status]?.[0] ?? task.status)}${dependencyText}</span>
@@ -210,7 +299,7 @@ function boardMarkup() {
     const grouped = tasks.filter((task) => statuses.includes(task.status));
     if (grouped.length === 0) return "";
     return `<section class="group" aria-labelledby="group-${name.toLowerCase()}">
-      <h2 class="group-heading" id="group-${name.toLowerCase()}">${name}<span>${grouped.length}</span></h2>
+      <h2 class="group-heading phase-${GROUP_PHASES[name]}" id="group-${name.toLowerCase()}">${name}<span>${grouped.length}</span></h2>
       <ul class="task-list">${grouped.map(taskRow).join("")}</ul>
     </section>`;
   }).join("");
@@ -282,14 +371,14 @@ function taskForm(task = null) {
 }
 
 function reviewMarkup(review) {
-  return `<div class="notice">
+  return `<div class="notice review-notice">
     <strong>Round ${review.round_number}: ${escapeHtml(review.verdict)} · ${escapeHtml(review.confidence)} confidence</strong>
     <div class="task-meta">Independent model: ${escapeHtml(review.reviewer_model)} · ${escapeHtml(formatDate(review.created_at))}</div>
     <ul class="review-results">
       ${review.evidence
         .map(
           (result) =>
-            `<li><span aria-hidden="true">${result.status === "pass" ? "✓" : result.status === "warn" ? "!" : "×"}</span><span><strong>${escapeHtml(result.status)}</strong><br>${escapeHtml(result.evidence)}</span></li>`,
+            `<li class="review-result-${escapeHtml(result.status)}"><span aria-hidden="true">${result.status === "pass" ? "✓" : result.status === "warn" ? "!" : "×"}</span><span><strong>${escapeHtml(result.status)}</strong><br>${escapeHtml(result.evidence)}</span></li>`,
         )
         .join("")}
     </ul>
@@ -306,7 +395,7 @@ function actionMarkup(task) {
     </div>`;
   }
   if (task.status === "human_review") {
-    return `<div class="notice">
+    return `<div class="notice review-notice">
       <strong>Human merge boundary</strong>
       <p>Inspect the PR and evidence above. Approval asks the Manager to merge through supported platform tools; comments return to the same developer session.</p>
       <div class="actions">
@@ -330,7 +419,7 @@ function actionMarkup(task) {
     (amendment) => amendment.status === "pending",
   );
   if (task.status === "needs_human" && pendingAmendment) {
-    return `<div class="notice">
+    return `<div class="notice attention-notice">
       <strong>Criterion amendment requires a decision</strong>
       <p>${escapeHtml(pendingAmendment.proposed_text)}</p>
       <p class="task-meta">Rationale: ${escapeHtml(pendingAmendment.rationale)}</p>
@@ -344,7 +433,7 @@ function actionMarkup(task) {
     task.status === "needs_human" &&
     task.attention_reason === "review_remediation_cap_reached"
   ) {
-    return `<div class="notice">
+    return `<div class="notice attention-notice">
       <strong>Manager remediation cap reached</strong>
       <p>Two failed Manager review rounds require an explicit human decision. Generic retry is disabled.</p>
       <form id="override-form">
@@ -362,7 +451,7 @@ function actionMarkup(task) {
     const failed = task.dependencies.filter((dependency) =>
       ["denied", "cancelled"].includes(dependency.status),
     );
-    return `<div class="notice">
+    return `<div class="notice attention-notice">
       <strong>Dependency cannot complete</strong>
       <p>Remove a denied or cancelled dependency explicitly before dispatch can resume.</p>
       <div class="actions">
@@ -377,7 +466,7 @@ function actionMarkup(task) {
     const session = task.sessions[0];
     const stopped = session &&
       ["stopped", "cancelled", "terminated"].includes(session.status);
-    return `<div class="notice">
+    return `<div class="notice attention-notice">
       <strong>Safe stop requested</strong>
       <p>${stopped ? "The Manager confirmed the external session stopped. Cancellation can now be finalized." : "Direct cancellation is disabled while an external session may still be live. The Manager must deliver the stop request and confirm session state."}</p>
       ${stopped ? `<div class="actions"><button type="button" class="button-danger" data-command="confirm-cancellation">Confirm cancellation</button></div>` : ""}
@@ -393,7 +482,7 @@ function actionMarkup(task) {
           session.status,
         ),
     );
-    return `<div class="notice">
+    return `<div class="notice attention-notice">
       <strong>External session reconciliation required</strong>
       <p>${live.length ? `${live.length} correlated external session${live.length === 1 ? "" : "s"} must be stopped before this task can resume ${escapeHtml(STATUS[task.resume_status]?.[0] ?? task.resume_status)}.` : "All correlated sessions are terminal. Restore the task's prior state when ready."}</p>
       ${live.length === 0 ? `<div class="actions"><button type="button" class="button-primary" data-command="resolve-external">Resolve and restore task</button></div>` : ""}
@@ -414,7 +503,7 @@ function actionMarkup(task) {
     return `<div class="actions"><button type="button" class="button-danger" data-command="cancel-task">Cancel task</button></div>`;
   }
   if (task.status === "dispatching") {
-    return `<div class="notice"><strong>Dispatch intent is being reconciled</strong><p>Cancellation is unavailable until the external session correlation is resolved.</p></div>`;
+    return `<div class="notice running-notice"><strong>Dispatch intent is being reconciled</strong><p>Cancellation is unavailable until the external session correlation is resolved.</p></div>`;
   }
   if (["in_progress", "manager_review", "dev_fixing"].includes(task.status)) {
     return `<form id="stop-form">
@@ -449,7 +538,7 @@ function inspectorMarkup() {
       ${statusMarkup(task.status)}
     </header>
     ${message ? `<div class="notice ${message.type === "error" ? "error" : ""}" role="${message.type === "error" ? "alert" : "status"}">${escapeHtml(message.text)}</div>` : ""}
-    ${waiting ? `<div class="notice"><strong>Dispatch waiting: ${escapeHtml(waiting.reason.replaceAll("_", " "))}</strong><p>${escapeHtml(waiting.blockedBy.map((item) => item.title ?? item.id).join(", "))}</p></div>` : ""}
+    ${waiting ? `<div class="notice attention-notice"><strong>Dispatch waiting: ${escapeHtml(waiting.reason.replaceAll("_", " "))}</strong><p>${escapeHtml(waiting.blockedBy.map((item) => item.title ?? item.id).join(", "))}</p></div>` : ""}
     <p class="description">${escapeHtml(task.description)}</p>
     <h3>Success criteria</h3>
     <ul class="criteria">${task.criteria.map((criterion) => `<li><span aria-hidden="true">□</span><span>${escapeHtml(criterion.text)}</span></li>`).join("")}</ul>
@@ -478,6 +567,20 @@ function render() {
     <header class="topbar">
       <div class="brand"><h1>Agent OS</h1><p>Operational task control</p></div>
       <label class="search"><span class="sr-only">Search tasks</span><input id="task-search" type="search" placeholder="Search tasks" value="${escapeHtml(filters.query)}"></label>
+      <label class="theme-control">Theme
+        <select id="theme-select" aria-label="Color theme">
+          ${[
+            ["system", "System"],
+            ["light", "Light"],
+            ["dark", "Dark"],
+          ]
+            .map(
+              ([value, label]) =>
+                `<option value="${value}"${state.preferences?.theme === value ? " selected" : ""}>${label}</option>`,
+            )
+            .join("")}
+        </select>
+      </label>
       <button type="button" data-command="refresh-projects" ${pending ? "disabled" : ""}>Refresh projects</button>
       <button type="button" data-command="restart-manager" ${pending ? "disabled" : ""}>Restart manager</button>
       <button type="button" class="button-primary" data-command="new-task" ${pending || !state.projects.some((project) => project.active) ? "disabled" : ""}>Add task</button>
@@ -492,6 +595,35 @@ function render() {
         ${message && !selectedId ? `<div class="notice ${message.type === "error" ? "error" : ""}" role="${message.type === "error" ? "alert" : "status"}">${escapeHtml(message.text)}</div>` : ""}
         ${boardMarkup()}
       </section>
+      <div
+        class="splitter"
+        id="workspace-splitter"
+        role="separator"
+        aria-label="Resize task list and task details"
+        aria-orientation="vertical"
+        aria-valuemin="${MIN_SPLIT}"
+        aria-valuemax="${MAX_SPLIT}"
+        aria-valuenow="${normalizeSplit(state.preferences?.splitPercent)}"
+        tabindex="0"
+        title="Resize task list and task details"
+      >
+        <div class="splitter-controls" aria-label="Resize panels">
+          <button
+            type="button"
+            class="splitter-nudge"
+            data-command="nudge-split-left"
+            aria-label="Make task list narrower"
+            title="Make task list narrower"
+          >‹</button>
+          <button
+            type="button"
+            class="splitter-nudge"
+            data-command="nudge-split-right"
+            aria-label="Make task list wider"
+            title="Make task list wider"
+          >›</button>
+        </div>
+      </div>
       <aside class="inspector" aria-label="Task details">${inspectorMarkup()}</aside>
     </div>
     <div class="sr-only" aria-live="polite">${escapeHtml(message?.text ?? "")}</div>
@@ -527,6 +659,16 @@ app.addEventListener("click", async (event) => {
     await mutate("refresh_projects");
   } else if (command === "restart-manager") {
     await mutate("restart_manager");
+  } else if (
+    command === "nudge-split-left" ||
+    command === "nudge-split-right"
+  ) {
+    const current = normalizeSplit(
+      document.documentElement.style.getPropertyValue("--aos-list-pane"),
+    );
+    const direction = command === "nudge-split-left" ? -8 : 8;
+    const splitPercent = applySplit(current + direction);
+    await mutate("set_split", { splitPercent });
   } else if (command === "approve-task") {
     await mutate("approve_task", { taskId: task.id, expectedVersion: task.version });
   } else if (command === "deny-task") {
@@ -542,6 +684,120 @@ app.addEventListener("click", async (event) => {
       amendmentId: button.dataset.amendmentId,
       decision: button.dataset.decision,
       expectedVersion: task.version,
+    });
+
+    function beginSplitDrag(kind, id, splitter) {
+      const workspace = splitter.closest(".workspace");
+      splitDrag = {
+        kind,
+        id,
+        rect: workspace.getBoundingClientRect(),
+      };
+      document.body.classList.add("is-resizing");
+    }
+
+    function updateSplitDrag(clientX) {
+      if (!splitDrag) return;
+      applySplit(splitFromPointer(clientX, splitDrag.rect));
+    }
+
+    function finishSplitDrag(clientX) {
+      if (!splitDrag) return;
+      const splitPercent = splitFromPointer(clientX, splitDrag.rect);
+      splitDrag = null;
+      document.body.classList.remove("is-resizing");
+      mutate("set_split", { splitPercent });
+    }
+
+    app.addEventListener("mousedown", (event) => {
+      const splitter = event.target.closest("#workspace-splitter");
+      if (
+        !splitter ||
+        event.target.closest(".splitter-nudge") ||
+        event.button !== 0
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      beginSplitDrag("mouse", "mouse", splitter);
+    });
+
+    window.addEventListener("mousemove", (event) => {
+      if (splitDrag?.kind !== "mouse") return;
+      event.preventDefault();
+      updateSplitDrag(event.clientX);
+    });
+
+    window.addEventListener("mouseup", (event) => {
+      if (splitDrag?.kind !== "mouse") return;
+      event.preventDefault();
+      finishSplitDrag(event.clientX);
+    });
+
+    app.addEventListener(
+      "touchstart",
+      (event) => {
+        const splitter = event.target.closest("#workspace-splitter");
+        const touch = event.changedTouches[0];
+        if (!splitter || event.target.closest(".splitter-nudge") || !touch) return;
+        event.preventDefault();
+        beginSplitDrag("touch", touch.identifier, splitter);
+      },
+      { passive: false },
+    );
+
+    window.addEventListener(
+      "touchmove",
+      (event) => {
+        if (splitDrag?.kind !== "touch") return;
+        const touch = Array.from(event.changedTouches).find(
+          (candidate) => candidate.identifier === splitDrag.id,
+        );
+        if (!touch) return;
+        event.preventDefault();
+        updateSplitDrag(touch.clientX);
+      },
+      { passive: false },
+    );
+
+    window.addEventListener("touchend", (event) => {
+      if (splitDrag?.kind !== "touch") return;
+      const touch = Array.from(event.changedTouches).find(
+        (candidate) => candidate.identifier === splitDrag.id,
+      );
+      if (!touch) return;
+      finishSplitDrag(touch.clientX);
+    });
+
+    window.addEventListener("touchcancel", () => {
+      if (splitDrag?.kind !== "touch") return;
+      splitDrag = null;
+      document.body.classList.remove("is-resizing");
+      applySplit(state?.preferences?.splitPercent);
+      render();
+    });
+
+    app.addEventListener("dblclick", (event) => {
+      if (!event.target.closest("#workspace-splitter")) return;
+      const splitPercent = applySplit(DEFAULT_SPLIT);
+      mutate("set_split", { splitPercent });
+    });
+
+    app.addEventListener("keydown", (event) => {
+      if (event.target.id !== "workspace-splitter" || pending) return;
+      const current = normalizeSplit(
+        document.documentElement.style.getPropertyValue("--aos-list-pane"),
+      );
+      let next = current;
+      if (event.key === "ArrowLeft") next = current - 2;
+      else if (event.key === "ArrowRight") next = current + 2;
+      else if (event.key === "Home") next = MIN_SPLIT;
+      else if (event.key === "End") next = MAX_SPLIT;
+      else return;
+      event.preventDefault();
+      const splitPercent = applySplit(next);
+      mutate("set_split", { splitPercent });
     });
   } else if (command === "remove-failed-dependency") {
     await mutate("remove_failed_dependency", {
@@ -574,6 +830,10 @@ app.addEventListener("change", (event) => {
   if (event.target.id === "project-filter") {
     filters.project = event.target.value;
     render();
+  } else if (event.target.id === "theme-select") {
+    const theme = event.target.value;
+    applyTheme(theme);
+    mutate("set_theme", { theme });
   }
 });
 
@@ -642,7 +902,14 @@ app.addEventListener("submit", async (event) => {
 render();
 fetchState().catch((error) => {
   message = { type: "error", text: error.message };
-  state = { projects: [], tasks: [], events: [], dispatchPlan: { ready: [], waiting: [] }, generatedAt: new Date().toISOString() };
+  state = {
+    projects: [],
+    tasks: [],
+    events: [],
+    preferences: { theme: "system", splitPercent: DEFAULT_SPLIT },
+    dispatchPlan: { ready: [], waiting: [] },
+    generatedAt: new Date().toISOString(),
+  };
   render();
 });
 

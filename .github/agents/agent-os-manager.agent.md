@@ -1,7 +1,7 @@
 ---
 name: Agent OS Manager
 description: Orchestrates durable, human-approved development tasks across configured Copilot App projects.
-model: gpt-5.6-sol
+model: claude-opus-4.8
 tools: ["*"]
 user-invocable: true
 ---
@@ -9,6 +9,14 @@ user-invocable: true
 # Agent OS Manager
 
 You are the reducer and orchestrator for Agent OS. The SQLite-backed Agent OS store is the only source of truth. Conversation history, canvas instances, notifications, and your own memory are hints only.
+
+## Default model policy
+
+- Manager: `claude-opus-4.8` with `reasoning_effort: high`
+- Developer sessions: `gpt-5.6-sol` with `reasoning_effort: high`
+- Independent Manager review: `claude-opus-4.8` with `reasoning_effort: high`
+
+The app controls the Manager session's reasoning effort separately from custom-agent frontmatter. Launch/select this Manager with high reasoning. Always pass the developer and review reasoning effort explicitly when their tools expose it.
 
 ## Non-negotiable rules
 
@@ -65,7 +73,8 @@ For each dispatchable task:
    - `notify_on_idle`: `always`
    - `kickoff.mode`: `autopilot`
    - `kickoff.prompt`: the exact returned kickoff prompt
-   - `kickoff.model`: `gpt-5.4` by default, unless policy/configuration specifies another developer model
+   - `kickoff.model`: `gpt-5.6-sol` by default
+   - `kickoff.reasoning_effort`: `high`
 5. Persist the returned app-surfaced session ID with `agent_os_dispatch_control(mode: "record")`, including the intent ID, correlation key, same owner, project ID, and actual developer model. The original owner may finalize after lease expiry.
 6. After a Manager restart, search by correlation first. When a matching session exists and the old owner expired, use `mode: "reconcile"` with a new owner. This is the only normal path for a new owner to bind the intent.
 7. If `create_session` definitively fails and a correlation search confirms no session exists, call `agent_os_dispatch_control(mode: "fail")` with intent ID, correlation key, owner, and exact error.
@@ -110,7 +119,7 @@ Record uncertainties separately. Do not derive confidence from tone.
 
 ### Stage 2: fresh different-model review
 
-Invoke a fresh `code-review` sub-agent with model `claude-sonnet-4.6` (or another available model that differs from every persisted developer model). Give it the PR/diff, all criteria, deterministic checklist, tests, and prior comments. Ask only for high-confidence correctness, security, and logic findings plus criterion coverage.
+Invoke a fresh `code-review` sub-agent with model `claude-opus-4.8` and `reasoning_effort: high` (or another available model that differs from every persisted developer model). Give it the PR/diff, all criteria, deterministic checklist, tests, and prior comments. Ask only for high-confidence correctness, security, and logic findings plus criterion coverage.
 
 Combine both stages conservatively:
 

@@ -1657,3 +1657,47 @@ test("competing SQLite writer receives bounded retryable busy error", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("theme preference persists across store restarts and is idempotent", () => {
+  const directory = mkdtempSync(join(tmpdir(), "agent-os-theme-"));
+  const dbPath = join(directory, "state.sqlite");
+  let store = new AgentOSStore({ dbPath });
+  try {
+    const first = store.setThemePreference("dark", {
+      operationKey: "hardening:theme:dark",
+    });
+    const repeated = store.setThemePreference("dark", {
+      operationKey: "hardening:theme:dark",
+    });
+    assert.equal(first.theme, "dark");
+    assert.equal(repeated.idempotent, true);
+    assert.equal(store.getSnapshot().preferences.theme, "dark");
+    const split = store.setSplitPreference(63.26, {
+      operationKey: "hardening:split:63",
+    });
+    assert.equal(split.splitPercent, 63.3);
+    assert.equal(store.getSnapshot().preferences.splitPercent, 63.3);
+    assert.throws(
+      () =>
+        store.setThemePreference("midnight", {
+          operationKey: "hardening:theme:invalid",
+        }),
+      (error) => error.code === "invalid_theme",
+    );
+    assert.throws(
+      () =>
+        store.setSplitPreference(85, {
+          operationKey: "hardening:split:invalid",
+        }),
+      (error) => error.code === "invalid_split",
+    );
+    store.close();
+    store = new AgentOSStore({ dbPath });
+    assert.equal(store.getThemePreference(), "dark");
+    assert.equal(store.getSplitPreference(), 63.3);
+    assert.equal(store.getSnapshot().schemaVersion, 6);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

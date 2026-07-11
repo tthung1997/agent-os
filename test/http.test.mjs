@@ -73,6 +73,47 @@ test("dashboard API enforces token, origin, validation, persistence, and wake-up
     );
     assert.equal(validLocalhost.status, 200);
 
+    const theme = await fetch(`${dashboard.url}api/actions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-OS-Token": "test-token",
+        Origin: dashboard.url.slice(0, -1),
+      },
+      body: JSON.stringify({
+        action: "set_theme",
+        operationKey: "http:set-theme:dark",
+        input: { theme: "dark" },
+      }),
+    });
+    assert.equal(theme.status, 200);
+    assert.equal(store.getSnapshot().preferences.theme, "dark");
+    assert.equal(wakes.length, 0);
+    const themedHtml = await fetch(dashboard.url);
+    assert.match(await themedHtml.text(), /data-aos-theme="dark"/);
+
+    const split = await fetch(`${dashboard.url}api/actions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-OS-Token": "test-token",
+        Origin: dashboard.url.slice(0, -1),
+      },
+      body: JSON.stringify({
+        action: "set_split",
+        operationKey: "http:set-split:64",
+        input: { splitPercent: 64 },
+      }),
+    });
+    assert.equal(split.status, 200);
+    assert.equal(store.getSnapshot().preferences.splitPercent, 64);
+    assert.equal(wakes.length, 0);
+    const splitHtml = await fetch(dashboard.url);
+    assert.match(
+      await splitHtml.text(),
+      /meta name="agent-os-split" content="64"/,
+    );
+
     const unauthorized = await fetch(`${dashboard.url}api/state`);
     assert.equal(unauthorized.status, 401);
 

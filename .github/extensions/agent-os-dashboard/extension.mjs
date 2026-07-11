@@ -465,6 +465,8 @@ const canvas = createCanvas({
               "confirm_cancellation",
               "resolve_external_reconciliation",
               "override_review_cap",
+              "set_theme",
+              "set_split",
               "refresh_projects",
               "restart_manager",
             ],
@@ -484,17 +486,19 @@ const canvas = createCanvas({
         try {
           const result = dispatchDashboardAction(store, ctx.input);
           publishState();
-          try {
-            await wakeManager({
-              action: ctx.input.action,
-              taskId: ctx.input.input?.taskId ?? result.task?.id ?? null,
-              eventId: result.eventId,
-            });
-          } catch (error) {
-            throw new CanvasError(
-              "manager_wake_failed",
-              `Action persisted as event ${result.eventId ?? "unknown"}, but Manager wake failed: ${error.message}`,
-            );
+          if (!["set_theme", "set_split"].includes(ctx.input.action)) {
+            try {
+              await wakeManager({
+                action: ctx.input.action,
+                taskId: ctx.input.input?.taskId ?? result.task?.id ?? null,
+                eventId: result.eventId,
+              });
+            } catch (error) {
+              throw new CanvasError(
+                "manager_wake_failed",
+                `Action persisted as event ${result.eventId ?? "unknown"}, but Manager wake failed: ${error.message}`,
+              );
+            }
           }
           return result;
         } catch (error) {

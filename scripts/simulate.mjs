@@ -32,7 +32,7 @@ function complete(task, suffix) {
       sessionId: `simulation-session-${suffix}`,
       projectId: task.target_project_id,
       owner,
-      devModel: "gpt-5.4",
+      devModel: "gpt-5.6-sol",
       intentId: prepared.intent.id,
       correlationKey: prepared.intent.correlationKey,
     },
@@ -53,7 +53,7 @@ function complete(task, suffix) {
   current = store.submitReview(
     {
       taskId: task.id,
-      reviewerModel: "claude-sonnet-4.6",
+      reviewerModel: "claude-opus-4.8",
       verdict: "pass",
       results: current.criteria.map((criterion) => ({
         criterionId: criterion.id,

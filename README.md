@@ -51,6 +51,14 @@ npm run verify
 
 The Manager begins every turn with `agent_os_get_state` and ends by reading state again. Conversation history is not state.
 
+Default model policy:
+
+- Manager: Claude Opus 4.8, high reasoning
+- Developer: GPT-5.6 Sol, high reasoning
+- Independent review: Claude Opus 4.8, high reasoning
+
+Custom-agent frontmatter selects the Manager model, while the app controls Manager reasoning effort separately. Developer sessions and review sub-agents receive `reasoning_effort: high` explicitly.
+
 1. The Manager uses `agent_os_draft_task` to persist a suggested task with a target project, priority, estimate, predicted scopes, dependencies, and explicit success criteria. Humans can also add or edit suggested tasks in the Canvas.
 2. Human approval changes `suggested -> approved`.
 3. The Manager reads the dispatch plan and atomically persists a deterministic dispatch intent/correlation with `agent_os_dispatch_control(mode: "prepare")`.
@@ -75,6 +83,12 @@ The Canvas groups work into Proposed, Running, Review, Attention, and Completed 
 - task audit trail and legal human actions
 
 Available human actions are contextual: create/edit/approve/deny, cancel, comment, approve for merge, accept/reject a criterion amendment, retry blocked/stale work, refresh projects, and restart the Manager reducer.
+
+The top bar includes a persistent **System / Light / Dark** theme selector. System follows Copilot host tokens; explicit modes use accessible restrained palettes. Theme changes are UI-only durable settings and do not wake the Manager.
+
+Workflow color is deliberately sparse: olive marks active work, blue marks review, amber marks attention, green marks completion/pass evidence, and red is reserved for failures. Unselected task rows remain neutral; phase color appears primarily in state symbols, counts, badges, selected rows, and review evidence.
+
+On desktop, use the divider's sticky left/right buttons to resize the task list and inspector; they remain centered in the viewport while long task details scroll. Dragging is also supported where the Canvas host delivers continuous pointer movement. The separator is keyboard accessible: Left/Right adjusts by 2%, Home/End selects the limits, and double-click resets it. The saved split applies to every Canvas instance; narrow layouts remain stacked.
 
 The Canvas also declares `apply_dashboard_action`, which routes those same validated mutations through the Canvas runtime for agent-driven operation without opening a separate browser. Human approval, denial, criterion, cancellation, and merge boundaries still require an explicit user instruction.
 

@@ -46,6 +46,10 @@ const canonicalSessionMigrationSql = readFileSync(
   resolve(moduleDirectory, "..", "migrations", "005_canonical_sessions.sql"),
   "utf8",
 );
+const preferencesMigrationSql = readFileSync(
+  resolve(moduleDirectory, "..", "migrations", "006_preferences.sql"),
+  "utf8",
+);
 
 const CREATE_SILENCE_MS = 120_000;
 const NEGATIVE_CHECK_GRACE_MS = 30_000;
@@ -107,6 +111,7 @@ export class AgentOSStore {
     this.db.exec(canonicalSessionMigrationSql);
     this.backfillCanonicalSessions();
     this.backfillFailedDependencies();
+    this.db.exec(preferencesMigrationSql);
   }
 
   applyCompatibilityColumns() {
@@ -390,6 +395,104 @@ export class AgentOSStore {
 
   close() {
     this.db.close();
+  }
+
+  getThemePreference() {
+    const setting = this.db
+      .prepare("SELECT value_json FROM settings WHERE key = 'theme'")
+      .get();
+    if (!setting) return "system";
+    const theme = parseJson(setting.value_json, "theme preference");
+    assert(
+      ["system", "light", "dark"].includes(theme),
+      "corrupt_state",
+      `Stored theme preference is invalid: ${String(theme)}`,
+      500,
+    );
+    return theme;
+  }
+
+  getSplitPreference() {
+    const setting = this.db
+      .prepare("SELECT value_json FROM settings WHERE key = 'split_percent'")
+      .get();
+    if (!setting) return 58;
+    const splitPercent = parseJson(
+      setting.value_json,
+      "split pane preference",
+    );
+    assert(
+      Number.isFinite(splitPercent) &&
+        splitPercent >= 30 &&
+        splitPercent <= 70,
+      "corrupt_state",
+      `Stored split pane preference is invalid: ${String(splitPercent)}`,
+      500,
+    );
+    return splitPercent;
+  }
+
+  setThemePreference(
+    theme,
+    { actor = "human", operationKey },
+  ) {
+    assert(
+      ["system", "light", "dark"].includes(theme),
+      "invalid_theme",
+      "Theme must be system, light, or dark.",
+    );
+    return this.withOperation(operationKey, "set_theme", (key) => {
+      const timestamp = nowIso(this.clock);
+      this.db
+        .prepare(
+          `INSERT INTO settings(key, value_json, updated_at)
+           VALUES ('theme', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(JSON.stringify(theme), timestamp);
+      const eventId = this.appendEvent({
+        type: "settings.theme_changed",
+        actor,
+        operationKey: key,
+        payload: { theme },
+      });
+      return { eventId, theme };
+    });
+  }
+
+  setSplitPreference(
+    splitPercent,
+    { actor = "human", operationKey },
+  ) {
+    assert(
+      Number.isFinite(splitPercent) &&
+        splitPercent >= 30 &&
+        splitPercent <= 70,
+      "invalid_split",
+      "Task-list width must be between 30 and 70 percent.",
+    );
+    const normalized = Math.round(splitPercent * 10) / 10;
+    return this.withOperation(operationKey, "set_split", (key) => {
+      const timestamp = nowIso(this.clock);
+      this.db
+        .prepare(
+          `INSERT INTO settings(key, value_json, updated_at)
+           VALUES ('split_percent', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(JSON.stringify(normalized), timestamp);
+      const eventId = this.appendEvent({
+        type: "settings.split_changed",
+        actor,
+        operationKey: key,
+        payload: { splitPercent: normalized },
+      });
+      return { eventId, splitPercent: normalized };
+    });
   }
 
   transaction(work) {
@@ -3352,8 +3455,12 @@ export class AgentOSStore {
             [["payload_json", "payload"]],
           );
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       generatedAt: nowIso(this.clock),
+      preferences: {
+        theme: this.getThemePreference(),
+        splitPercent: this.getSplitPreference(),
+      },
       projects,
       tasks,
       dispatchPlan: this.planDispatch(),

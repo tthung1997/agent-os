@@ -26,6 +26,22 @@ Restrained. Host semantic theme tokens own background, text, border, and focus b
 
 The olive fallback is the generated brand seed adapted to a readable product accent. It appears only when the host does not supply semantic tokens. Success, warning, error, and information treatments use the host's documented true-color tokens with low-chroma surface tints and explicit labels.
 
+### Theme modes
+
+The dashboard offers **System**, **Light**, and **Dark** modes. System follows the Copilot host semantic tokens. Explicit Light and Dark modes use restrained OKLCH neutrals with the same olive action accent, preserving hierarchy and non-color state cues across modes. The preference is stored in the durable Agent OS database, applies before the stylesheet paints, and is shared by every dashboard instance.
+
+### Semantic color dosage
+
+Color remains under roughly 10% of the interface. Neutral surfaces carry the workspace; color appears only where it improves operational scanning:
+
+- Olive: proposed, dispatchable, and running work
+- Blue: Manager and human review
+- Amber: blocked, stale, needs-human, and waiting states
+- Green: completed work and passing evidence
+- Red: failed evidence and destructive/error feedback
+
+Selected task rows receive a low-chroma phase tint and full hairline border. Unselected rows stay neutral, with only the leading state symbol carrying color.
+
 ## Typography
 
 Use the host sans stack (`--font-sans`) for all interface text and the host mono stack (`--font-mono`) for identifiers, operation keys, branches, and timestamps. Use a fixed compact scale:
@@ -49,6 +65,8 @@ The dashboard uses a compact top command bar, a status summary strip, and a two-
 - Completed
 
 The board uses list density rather than large cards. Rows have one border, one state marker, a task title, project, priority, and the next required action.
+
+On desktop, a keyboard-focusable vertical separator resizes the task list between 30% and 70% of the workspace. Sticky left/right controls remain centered in the viewport while long details scroll and provide reliable 8% adjustments in Canvas hosts that intercept continuous drag movement. Dragging remains supported where available; arrow keys adjust in 2% increments, Home/End select limits, and double-click restores the 58% default. The preference is durable and shared across Canvas instances. Below 820px, the layout stacks and the separator disappears.
 
 ## Components
 

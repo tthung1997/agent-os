@@ -24,14 +24,16 @@ function escapeAttribute(value) {
     .replaceAll(">", "&gt;");
 }
 
-function renderHtml({ token, instanceId }) {
+function renderHtml({ token, instanceId, theme, splitPercent }) {
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-aos-theme="${escapeAttribute(theme)}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
     <meta name="agent-os-token" content="${escapeAttribute(token)}">
     <meta name="agent-os-instance" content="${escapeAttribute(instanceId)}">
+    <meta name="agent-os-split" content="${escapeAttribute(splitPercent)}">
     <title>Agent OS</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="/app.css">
@@ -192,6 +194,16 @@ export function dispatchDashboardAction(store, body) {
         operationKey,
         expectedVersion: input.expectedVersion,
       });
+    case "set_theme":
+      return store.setThemePreference(input.theme, {
+        actor: "human",
+        operationKey,
+      });
+    case "set_split":
+      return store.setSplitPreference(input.splitPercent, {
+        actor: "human",
+        operationKey,
+      });
     case "refresh_projects":
       return store.requestManagerAction("refresh_projects", { operationKey });
     case "restart_manager":
@@ -230,7 +242,12 @@ export async function startDashboardServer({
       requireLoopbackHost(request, port);
       const url = new URL(request.url ?? "/", origin ?? "http://127.0.0.1");
       if (request.method === "GET" && url.pathname === "/") {
-        const body = renderHtml({ token, instanceId });
+        const body = renderHtml({
+          token,
+          instanceId,
+          theme: store.getThemePreference(),
+          splitPercent: store.getSplitPreference(),
+        });
         response.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Length": Buffer.byteLength(body),
@@ -286,19 +303,21 @@ export async function startDashboardServer({
         const body = await readJsonBody(request);
         const result = dispatchDashboardAction(store, body);
         onMutation?.();
-        try {
-          await onWake({
-            action: body.action,
-            taskId: body.input?.taskId ?? result.task?.id ?? null,
-            eventId: result.eventId,
-          });
-        } catch (error) {
-          throw new AgentOSError(
-            "manager_wake_failed",
-            `The action was saved, but the Manager could not be woken: ${error.message}`,
-            503,
-            { persisted: true, eventId: result.eventId },
-          );
+        if (!["set_theme", "set_split"].includes(body.action)) {
+          try {
+            await onWake({
+              action: body.action,
+              taskId: body.input?.taskId ?? result.task?.id ?? null,
+              eventId: result.eventId,
+            });
+          } catch (error) {
+            throw new AgentOSError(
+              "manager_wake_failed",
+              `The action was saved, but the Manager could not be woken: ${error.message}`,
+              503,
+              { persisted: true, eventId: result.eventId },
+            );
+          }
         }
         sendJson(response, 200, result);
         return;
