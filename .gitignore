@@ -1,0 +1,13 @@
+.agent-os/
+coverage/
+node_modules/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.*
+*.pem
+*.key

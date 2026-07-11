@@ -1,0 +1,16 @@
+{
+  "name": "agent-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "state": "node scripts/agent-os.mjs state",
+    "test": "node --test",
+    "simulate": "node scripts/simulate.mjs",
+    "verify": "npm run check && npm test && npm run simulate"
+  }
+}
