@@ -90,7 +90,7 @@ const tools = [
   {
     name: "agent_os_get_state",
     description:
-      "Read durable Agent OS projects, tasks, criteria, sessions, reviews, audit events, and dispatch plan.",
+      "Read durable Agent OS projects, tasks, criteria, sessions, reviews, improvement proposals, audit events, and dispatch plan.",
     parameters: {
       type: "object",
       properties: {
@@ -106,6 +106,29 @@ const tools = [
           auditLimit: args.auditLimit ?? 100,
         }),
       ),
+  },
+  {
+    name: "agent_os_propose_improvement",
+    description:
+      "Mine durable audit/review history, reconcile accepted outcomes, and deterministically suggest a capped evidence-backed set of advisory governance improvements.",
+    parameters: {
+      type: "object",
+      required: ["targetProjectId"],
+      properties: {
+       targetProjectId: { type: "string" },
+       startEventId: { type: "integer", minimum: 1 },
+       endEventId: { type: "integer", minimum: 1 },
+       minimumOccurrences: { type: "integer", minimum: 1, maximum: 100 },
+       maxProposals: { type: "integer", minimum: 1, maximum: 5 },
+       measureAfterTasks: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const result = store.runImprovementRetrospective(args);
+      publishState();
+      return asToolResult(result);
+    },
   },
   {
     name: "agent_os_sync_projects",
@@ -459,6 +482,8 @@ const canvas = createCanvas({
               "human_approve",
               "human_comment",
               "decide_amendment",
+              "accept_improvement",
+              "reject_improvement",
               "retry_task",
               "remove_failed_dependency",
               "request_stop",

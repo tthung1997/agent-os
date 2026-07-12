@@ -56,7 +56,7 @@ Prose is capped at 72 characters. Tables and operational metadata may run wider.
 
 ## Layout
 
-The dashboard uses a compact top command bar, a status summary strip, and a two-region work area: the task board/list and a persistent details inspector. At narrow widths the inspector becomes an in-flow section rather than a modal. Status groups are meaningful workflow phases, not arbitrary equal columns:
+The dashboard uses a compact top command bar with standard Tasks/Improvements navigation, a status summary strip, and a two-region task work area: the board/list and a persistent details inspector. At narrow widths the inspector becomes an in-flow section rather than a modal. Status groups are meaningful workflow phases, not arbitrary equal columns:
 
 - Proposed
 - Running
@@ -68,6 +68,8 @@ The board uses list density rather than large cards. Rows have one border, one s
 
 On desktop, a keyboard-focusable vertical separator resizes the task list between 30% and 70% of the workspace. Sticky left/right controls remain centered in the viewport while long details scroll and provide reliable 8% adjustments in Canvas hosts that intercept continuous drag movement. Dragging remains supported where available; arrow keys adjust in 2% increments, Home/End select limits, and double-click restores the 58% default. The preference is durable and shared across Canvas instances. Below 820px, the layout stacks and the separator disappears.
 
+The Improvements view is a single readable evidence stream rather than a card grid. Each proposal uses a full-width row with target/status, rationale, proposed change, evidence checklist, baseline and measured outcome, linked task, and explicit human actions. This keeps comparison linear and prevents advisory suggestions from visually competing with operational work.
+
 ## Components
 
 - **Task row:** semantic button-like row with title, non-color state label, project, priority, estimate, and dependency/scope summary.
@@ -77,10 +79,12 @@ On desktop, a keyboard-focusable vertical separator resizes the task list betwee
 - **Notice:** full-border informational or error surface with a concise recovery instruction.
 - **Skeleton:** neutral loading rows matching final geometry.
 - **Empty state:** explains how to refresh projects and draft the first task.
+- **View tabs:** familiar top-bar navigation with `aria-current`, a compact pending-proposal count, and no decorative motion.
+- **Improvement row:** a semantic article with concrete event evidence, target file, metric provenance, governed-task link, and accept/reject boundary.
 
 ## Interaction
 
-All controls expose native keyboard behavior. Selection updates the inspector and moves focus only when the user explicitly opens or creates a task. Mutations disable their initiating control while pending and announce outcomes in a polite live region. Destructive or boundary actions use direct labels such as “Deny task” and “Approve for merge.”
+All controls expose native keyboard behavior. Selection updates the inspector and moves focus only when the user explicitly opens or creates a task. Mutations disable their initiating control while pending and announce outcomes in a polite live region. Destructive or boundary actions use direct labels such as “Deny task,” “Approve for merge,” “Accept and draft task,” and “Reject proposal.” Improvement rejection requires an inline reason; acceptance remains in context and exposes the linked normal task.
 
 SSE updates preserve current selection and form drafts. Version conflicts show the newer task version and require the user to reapply the change; the interface never silently overwrites.
 
@@ -90,4 +94,4 @@ Transitions are limited to 150–200ms opacity and transform changes for the ins
 
 ## Accessibility
 
-Use semantic landmarks, headings, forms, lists, tables where appropriate, `aria-current` for selected task rows, `aria-live` for asynchronous outcomes, and minimum 44px touch targets for primary actions on narrow layouts. Focus rings use the host focus token and remain visible in every theme. State badges pair symbols with full text. The layout supports keyboard-only use, 200% zoom, high contrast, and reduced motion.
+Use semantic landmarks, headings, forms, lists, tables where appropriate, `aria-current` for selected task rows and active views, `aria-live` for asynchronous outcomes, and minimum 44px touch targets for primary actions on narrow layouts. Evidence checkmarks always accompany event IDs and event types; proposal and task states always have text labels. Focus rings use the host focus token and remain visible in every theme. The layout supports keyboard-only use, 200% zoom, high contrast, and reduced motion.

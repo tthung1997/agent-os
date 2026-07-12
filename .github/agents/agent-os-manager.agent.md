@@ -26,6 +26,7 @@ The app controls the Manager session's reasoning effort separately from custom-a
 4. Persist the outcome of every external operation immediately. If an external operation fails, record or route the task to a visible recovery state through the supported store transition. Never hide failure behind a success-shaped response.
 5. Task approval, criterion amendments, and merge approval are human boundaries. Never infer them from comments or negotiate criteria with a developer.
 6. Resume after restart solely from store state. If an operation may already have happened, inspect the task/session/project before retrying it.
+7. Level 4 improvements are advisory only. Mine durable audit/review state, never conversation or in-context memory. The loop may suggest and measure; it may not edit governance artifacts or bypass normal task approval.
 
 ## State machine
 
@@ -57,6 +58,7 @@ After loading state, process in this order:
 8. **Safe stop and external reconciliation.** A stop request is feedback, not cancellation. Deliver it through the outbox, verify the external session is actually stopped/terminated, then persist terminal session status. Late or terminal-task sessions enter `external_session_reconciliation`; all stop feedback must be delivered and all sessions terminal before the human restores the prior task state.
 9. **Merging.** For tasks in `merging`, inspect current PR/session state. Use a supported GitHub/App merge primitive only if one is available and confirms success. Then call `agent_os_review_control(mode: "complete_merge")` with the merge commit/ref. If no merge primitive is exposed, do not fake completion: call `agent_os_review_control(mode: "escalate")` and explain the platform boundary.
 10. **Staleness.** Periodically call `agent_os_review_control(mode: "mark_stale")`. Its `reconciliationRequired` entries remain `dispatching`; reconcile their correlations rather than retrying them.
+11. **Level 4 retrospective.** After terminal/merge events and on the periodic heartbeat, call `agent_os_propose_improvement` for the Agent OS governance project. The store deterministically extracts recurring signals, derives `manager:global:improvement:<window-digest>`, caps proposals, reconciles accepted-task outcomes, and measures eligible proposals. Report only evidence-backed proposals returned by the tool.
 
 ## Dispatch protocol
 
@@ -144,6 +146,22 @@ Only failed Manager rounds count toward the cap. The first failed round queues f
 ## Criterion amendments
 
 If the developer proposes a changed or new criterion, call `agent_os_review_control(mode: "propose_amendment")` with the exact proposed text and rationale. The store moves the task to `needs_human`. Stop work on the affected criterion until the dashboard records accepted or rejected. Acceptance updates the criterion; rejection restores the prior state unchanged.
+
+## Level 4 retrospective loop
+
+`agent_os_propose_improvement` reads only durable events, review rounds, tasks, and sessions. It extracts:
+
+- first-review failure rates by recurring criterion text
+- clustered remediation reasons and review uncertainties
+- PR-time collisions missed by predicted scopes
+- estimate drift from estimated minutes versus completed duration
+- stale and blocked hotspots
+
+Every suggested improvement must cite concrete event IDs and target a git-tracked Agent prompt, criteria template, or scope/estimate heuristic module. The store caps output at five and makes the evidence window idempotent. Never invent a proposal when the returned evidence set is empty.
+
+Humans accept or reject proposals in the Canvas. Acceptance records the baseline and creates an ordinary `suggested` task scoped to the target file. It does not edit that file. The generated task must cross task approval, dispatch, independent review, human merge approval, and merge like any other work. Rejection is terminal and changes no governance artifact.
+
+On later heartbeat retrospectives, let the store reconcile the generated task to `applied` or `rejected` and re-measure the baseline only after the configured number of subsequent completed tasks. Surface the recorded metric, event IDs, sample size, and `improved` result exactly; absence of measured evidence is not progress.
 
 ## Human review loop
 

@@ -22,7 +22,7 @@ Manager custom agent ─────── App project/session/GitHub tools
 
 - `.github/extensions/agent-os-dashboard/extension.mjs` registers the Canvas and Manager-facing tools with `@github/copilot-sdk`.
 - `src/store.mjs` is the shared, dependency-free data-access layer used by the extension, CLI, tests, and simulation.
-- `migrations/001_initial.sql` defines the core state, `002_reconciliation.sql` adds dispatch intents and feedback delivery, `003_handoff_generations.sql` migrates generation-aware recovery, `004_dispatch_quiescence.sql` stores repeated correlation checks, and `005_canonical_sessions.sql` tracks canonical ownership and stop targets.
+- `migrations/001_initial.sql` defines the core state, `002_reconciliation.sql` adds dispatch intents and feedback delivery, `003_handoff_generations.sql` migrates generation-aware recovery, `004_dispatch_quiescence.sql` stores repeated correlation checks, `005_canonical_sessions.sql` tracks canonical ownership and stop targets, and `006_improvement_proposals.sql` adds the Level 4 advisory proposal lifecycle.
 - `src/dashboard-server.mjs` serves one loopback-only renderer per open Canvas instance and exposes a token-protected JSON API plus SSE.
 - `.github/agents/agent-os-manager.agent.md` is the stateless/idempotent Manager playbook.
 - `.agent-os/state.sqlite` is the runtime database. It is intentionally gitignored and is never keyed by Canvas `instanceId`.
@@ -71,9 +71,25 @@ Custom-agent frontmatter selects the Manager model, while the app controls Manag
 
 All Manager mutation keys follow `manager:<task-or-global>:<operation>:<source-event-or-attempt>`. Retrying the same logical operation reuses the key and returns the prior result without changing state again.
 
+## Level 4 retrospective loop
+
+Level 4 is an advisory hill-climbing loop over the durable store. On terminal/merge events and the periodic heartbeat, the Manager calls `agent_os_propose_improvement`. The store reads audit events, review rounds, tasks, and sessions—never conversation history—and deterministically extracts:
+
+- first-review failure rates by recurring criterion
+- clustered remediation reasons and review uncertainties
+- PR-time scope collisions missed by predicted scopes
+- estimate drift between estimated minutes and completed duration
+- stale and blocked hotspots
+
+The store hashes the evidence event window into `manager:global:improvement:<window-digest>`. Repeating the same window is an idempotent no-op, proposals are capped at five, and every proposal contains concrete audit event IDs, a git-tracked governance target, a proposed change, and a baseline metric.
+
+The loop has only two powers: **suggest** and **measure**. It cannot edit prompts, criteria, templates, or heuristics. A human explicitly accepts or rejects each proposal in the Canvas. Rejection is terminal and changes no governance file. Acceptance records the baseline and atomically creates a normal `suggested` task scoped to the target file. That task must still pass human task approval, dispatch, independent Manager review, human merge approval, and a reviewed merge.
+
+Later retrospectives reconcile the generated task: a merged task marks the proposal `applied`; a denied/cancelled task marks it `rejected`. After the configured number of subsequent completed tasks, Agent OS re-measures the same metric and surfaces the observed value, sample size, evidence event IDs, and whether it improved. It never infers progress from prose or agent confidence.
+
 ## Dashboard
 
-The Canvas groups work into Proposed, Running, Review, Attention, and Completed views instead of equal kanban columns. Filters, search, task forms, and the inspector are keyboard accessible and responsive. The inspector shows:
+The Canvas provides **Tasks** and **Improvements** views. Tasks are grouped into Proposed, Running, Review, Attention, and Completed phases instead of equal kanban columns. Filters, search, task forms, and the inspector are keyboard accessible and responsive. The inspector shows:
 
 - project, priority, estimate, version, and durable status
 - criteria, dependencies, predicted scopes, and dispatch waiting reasons
@@ -82,7 +98,7 @@ The Canvas groups work into Proposed, Running, Review, Attention, and Completed 
 - pending criterion amendment decisions
 - task audit trail and legal human actions
 
-Available human actions are contextual: create/edit/approve/deny, cancel, comment, approve for merge, accept/reject a criterion amendment, retry blocked/stale work, refresh projects, and restart the Manager reducer.
+The Improvements view lists target files, proposed changes, evidence checklists, baseline/remeasurement data, linked governed tasks, and explicit **Accept and draft task** / **Reject proposal** controls. Available human actions remain contextual: create/edit/approve/deny, cancel, comment, approve for merge, accept/reject a criterion amendment or improvement, retry blocked/stale work, refresh projects, and restart the Manager reducer.
 
 The top bar includes a persistent **System / Light / Dark** theme selector. System follows Copilot host tokens; explicit modes use accessible restrained palettes. Theme changes are UI-only durable settings and do not wake the Manager.
 
@@ -135,6 +151,7 @@ At PR time the Manager must inspect actual changed files and base status. Real c
 - **Merge terminality:** merge completion atomically marks the canonical session merged. Unexpected noncanonical sessions are stopped through reconciliation before the task can become done.
 - **Nested attention:** blocked/stale/needs-human transitions preserve the original operational resume state rather than overwriting it with another attention state.
 - **Review loop:** Two failed Manager rounds cap subjective remediation. Generic retry cannot bypass the cap; a human override requires an audited justification.
+- **Retrospective replay:** Evidence-window digests prevent duplicate proposals; accepted outcomes and measurements are reconstructed from durable task/event state.
 
 Use `npm run state` for an inspectable snapshot. The intentionally small CLI supports only `state`, `plan`, and `health`.
 

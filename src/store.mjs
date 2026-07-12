@@ -50,10 +50,15 @@ const preferencesMigrationSql = readFileSync(
   resolve(moduleDirectory, "..", "migrations", "006_preferences.sql"),
   "utf8",
 );
+const improvementMigrationSql = readFileSync(
+  resolve(moduleDirectory, "..", "migrations", "006_improvement_proposals.sql"),
+  "utf8",
+);
 
 const CREATE_SILENCE_MS = 120_000;
 const NEGATIVE_CHECK_GRACE_MS = 30_000;
 const LATE_RESULT_GRACE_MS = 120_000;
+const MAX_IMPROVEMENT_PROPOSALS = 5;
 
 function nowIso(clock) {
   return new Date(clock()).toISOString();
@@ -77,6 +82,59 @@ function mapJsonRows(rows, fields) {
 
     return mapped;
   });
+}
+
+function mapImprovement(row) {
+  if (!row) return null;
+  const mapped = { ...row };
+  mapped.evidence_event_ids = parseJson(
+    row.evidence_event_ids,
+    `evidence_event_ids for improvement ${row.id}`,
+  );
+  mapped.baseline_metric = parseJson(
+    row.baseline_metric,
+    `baseline_metric for improvement ${row.id}`,
+  );
+  mapped.measurement =
+    row.measurement == null
+      ? null
+      : parseJson(row.measurement, `measurement for improvement ${row.id}`);
+  return mapped;
+}
+
+function normalizeSignalText(value) {
+  return String(value)
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9._/-]+/g, " ")
+    .trim()
+    .replaceAll(/\s+/g, " ")
+    .slice(0, 240);
+}
+
+function windowDigest(value) {
+  return createHash("sha256")
+    .update(JSON.stringify(value))
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function roundMetric(value) {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function assertImprovementTarget(value) {
+  const target = assertString(value, "target", { max: 500 });
+  const governanceFile =
+    target.endsWith(".agent.md") ||
+    /(?:^|\/)(?:criteria|templates)(?:\/|[-_.])/i.test(target) ||
+    /(?:scope[-_.]?heuristic|estimate[-_.]?calibration)/i.test(target) ||
+    target === "src/store.mjs";
+  assert(
+    governanceFile && !target.startsWith("/") && !target.includes(".."),
+    "invalid_improvement_target",
+    "Improvement targets must be git-tracked Agent prompts, criteria templates, or scope/estimate heuristic modules.",
+  );
+  return target;
 }
 
 function isDatabaseBusy(error) {
@@ -112,6 +170,7 @@ export class AgentOSStore {
     this.backfillCanonicalSessions();
     this.backfillFailedDependencies();
     this.db.exec(preferencesMigrationSql);
+    this.db.exec(improvementMigrationSql);
   }
 
   applyCompatibilityColumns() {
@@ -3343,6 +3402,898 @@ export class AgentOSStore {
     });
   }
 
+  extractImprovementSignals({
+    startEventId = 1,
+    endEventId = null,
+  } = {}) {
+    assertInteger(startEventId, "startEventId", 1, Number.MAX_SAFE_INTEGER);
+    if (endEventId != null) {
+      assertInteger(endEventId, "endEventId", startEventId, Number.MAX_SAFE_INTEGER);
+    }
+    const latest = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM events").get().id;
+    const resolvedEnd = endEventId ?? latest;
+    const eventRows =
+      resolvedEnd < startEventId
+        ? []
+        : this.db
+            .prepare(
+              `SELECT id, task_id, type, actor, payload_json, created_at
+               FROM events WHERE id BETWEEN ? AND ? ORDER BY id`,
+            )
+            .all(startEventId, resolvedEnd);
+    const events = eventRows.map((event) => ({
+      ...event,
+      payload: parseJson(event.payload_json, `event ${event.id}`),
+    }));
+    const eventsByReview = new Map();
+    for (const event of events) {
+      if (typeof event.payload.reviewId === "string") {
+        eventsByReview.set(event.payload.reviewId, event);
+      }
+    }
+
+    const criterionGroups = new Map();
+    const remediationGroups = new Map();
+    const scopeGroups = new Map();
+    const estimateGroups = new Map();
+    const hotspotGroups = new Map();
+    const addTextSignal = (groups, text, eventId, prefix) => {
+      const normalized = normalizeSignalText(text);
+      if (!normalized) return;
+      const key = `${prefix}:${normalized}`;
+      const current = groups.get(key) ?? {
+        key,
+        label: String(text).trim(),
+        count: 0,
+        eventIds: new Set(),
+      };
+      current.count += 1;
+      current.eventIds.add(eventId);
+      groups.set(key, current);
+    };
+
+    const firstReviews = this.db
+      .prepare(
+        `SELECT review.id, review.task_id, review.evidence_json,
+                review.uncertainties_json
+         FROM review_rounds review
+         WHERE review.round_number = 1
+         ORDER BY review.created_at, review.id`,
+      )
+      .all();
+    for (const review of firstReviews) {
+      const event = eventsByReview.get(review.id);
+      if (!event) continue;
+      const evidence = parseJson(review.evidence_json, `review evidence ${review.id}`);
+      for (const result of evidence) {
+        const criterion = this.db
+          .prepare("SELECT text FROM criteria WHERE id = ?")
+          .get(result.criterionId);
+        if (!criterion) continue;
+        const normalized = normalizeSignalText(criterion.text);
+        const key = `criterion:${normalized}`;
+        const current = criterionGroups.get(key) ?? {
+          key,
+          criterion: criterion.text,
+          total: 0,
+          failures: 0,
+          eventIds: new Set(),
+        };
+        current.total += 1;
+        if (result.status === "fail") {
+          current.failures += 1;
+          addTextSignal(
+            remediationGroups,
+            result.evidence,
+            event.id,
+            "review-failure",
+          );
+        }
+        current.eventIds.add(event.id);
+        criterionGroups.set(key, current);
+      }
+      for (const uncertainty of parseJson(
+        review.uncertainties_json,
+        `review uncertainties ${review.id}`,
+      )) {
+        addTextSignal(
+          remediationGroups,
+          uncertainty,
+          event.id,
+          "review-uncertainty",
+        );
+      }
+    }
+
+    for (const event of events) {
+      const reason = event.payload.reason;
+      if (
+        typeof reason === "string" &&
+        (event.type === "feedback.released" ||
+          (event.type === "task.transitioned" &&
+            ["dev_fixing", "needs_human"].includes(event.payload.to)))
+      ) {
+        addTextSignal(remediationGroups, reason, event.id, "remediation");
+      }
+      const scopeMiss =
+        event.type === "scope.collision_detected" ||
+        ["pr_scope_collision", "predicted_scope_miss", "scope_collision"].includes(
+          reason,
+        ) ||
+        event.payload.scopeCollision === true;
+      if (scopeMiss) {
+        const files = Array.isArray(event.payload.files)
+          ? [...new Set(event.payload.files.map(String))].sort()
+          : [];
+        const label = files.length > 0 ? files.join(", ") : "PR-time scope collision";
+        const key = `scope:${normalizeSignalText(label)}`;
+        const current = scopeGroups.get(key) ?? {
+          key,
+          label,
+          count: 0,
+          eventIds: new Set(),
+        };
+        current.count += 1;
+        current.eventIds.add(event.id);
+        scopeGroups.set(key, current);
+      }
+      if (
+        event.task_id &&
+        event.type === "task.transitioned" &&
+        event.payload.to === "done"
+      ) {
+        const task = this.db
+          .prepare(
+            `SELECT estimate_minutes, target_project_id, target_project_name,
+                    approved_at, created_at, completed_at, canonical_session_id
+             FROM tasks WHERE id = ?`,
+          )
+          .get(event.task_id);
+        if (task?.completed_at) {
+          const canonicalSession = task.canonical_session_id
+            ? this.db
+                .prepare(
+                  "SELECT started_at, completed_at FROM sessions WHERE session_id = ?",
+                )
+                .get(task.canonical_session_id)
+            : null;
+          const startedAt = Date.parse(
+            canonicalSession?.started_at ?? task.approved_at ?? task.created_at,
+          );
+          const completedAt = Date.parse(task.completed_at);
+          const actualMinutes = Math.max(0, (completedAt - startedAt) / 60_000);
+          const driftRatio =
+            (actualMinutes - task.estimate_minutes) / task.estimate_minutes;
+          const key = `estimate:${task.target_project_id}`;
+          const current = estimateGroups.get(key) ?? {
+            key,
+            projectId: task.target_project_id,
+            projectName: task.target_project_name,
+            count: 0,
+            absoluteDriftTotal: 0,
+            signedDriftTotal: 0,
+            eventIds: new Set(),
+          };
+          current.count += 1;
+          current.absoluteDriftTotal += Math.abs(driftRatio);
+          current.signedDriftTotal += driftRatio;
+          current.eventIds.add(event.id);
+          estimateGroups.set(key, current);
+        }
+      }
+      const hotspot =
+        event.type === "task.dependency_failed" ||
+        (event.type === "task.transitioned" &&
+          ["blocked", "stale"].includes(event.payload.to));
+      if (hotspot && event.task_id) {
+        const task = this.db
+          .prepare("SELECT target_project_id, target_project_name FROM tasks WHERE id = ?")
+          .get(event.task_id);
+        if (task) {
+          const hotspotReason =
+            reason ??
+            (event.type === "task.dependency_failed"
+              ? "dependency_failed"
+              : event.payload.to);
+          const key = `hotspot:${task.target_project_id}:${normalizeSignalText(hotspotReason)}`;
+          const current = hotspotGroups.get(key) ?? {
+            key,
+            projectId: task.target_project_id,
+            projectName: task.target_project_name,
+            reason: hotspotReason,
+            count: 0,
+            eventIds: new Set(),
+          };
+          current.count += 1;
+          current.eventIds.add(event.id);
+          hotspotGroups.set(key, current);
+        }
+      }
+    }
+
+    const mapEvents = (entry) => ({
+      ...entry,
+      eventIds: [...entry.eventIds].sort((left, right) => left - right),
+    });
+    const criterionFailures = [...criterionGroups.values()]
+      .map((entry) => ({
+        ...mapEvents(entry),
+        failureRate: roundMetric(entry.failures / entry.total),
+      }))
+      .sort((left, right) => left.key.localeCompare(right.key));
+    const remediationClusters = [...remediationGroups.values()]
+      .map(mapEvents)
+      .sort((left, right) => left.key.localeCompare(right.key));
+    const scopeCollisions = [...scopeGroups.values()]
+      .map(mapEvents)
+      .sort((left, right) => left.key.localeCompare(right.key));
+    const estimateDrift = [...estimateGroups.values()]
+      .map((entry) => ({
+        ...mapEvents(entry),
+        meanAbsoluteDrift: roundMetric(entry.absoluteDriftTotal / entry.count),
+        meanSignedDrift: roundMetric(entry.signedDriftTotal / entry.count),
+        absoluteDriftTotal: undefined,
+        signedDriftTotal: undefined,
+      }))
+      .sort((left, right) => left.key.localeCompare(right.key));
+    const staleBlockedHotspots = [...hotspotGroups.values()]
+      .map(mapEvents)
+      .sort((left, right) => left.key.localeCompare(right.key));
+    const evidenceEventIds = [
+      ...new Set(
+        [
+          ...criterionFailures,
+          ...remediationClusters,
+          ...scopeCollisions,
+          ...estimateDrift,
+          ...staleBlockedHotspots,
+        ].flatMap(({ eventIds }) => eventIds),
+      ),
+    ].sort((left, right) => left - right);
+    const taskCount = new Set(
+      events.map(({ task_id: taskId }) => taskId).filter(Boolean),
+    ).size;
+    const completedTaskCount = new Set(
+      events
+        .filter(
+          (event) =>
+            event.task_id &&
+            event.type === "task.transitioned" &&
+            event.payload.to === "done",
+        )
+        .map(({ task_id: taskId }) => taskId),
+    ).size;
+    return {
+      window: {
+        startEventId,
+        endEventId: resolvedEnd,
+        digest: windowDigest({ startEventId, evidenceEventIds }),
+        evidenceEventIds,
+        taskCount,
+        completedTaskCount,
+        firstReviewCount: eventsByReview.size,
+      },
+      criterionFailures,
+      remediationClusters,
+      scopeCollisions,
+      estimateDrift,
+      staleBlockedHotspots,
+    };
+  }
+
+  buildImprovementCandidates(signals, minimumOccurrences) {
+    const candidates = [];
+    const baseline = (kind, signalKey, value, sampleSize, eventIds) => ({
+      kind,
+      signalKey,
+      value: roundMetric(value),
+      sampleSize,
+      direction: "decrease",
+      windowStartEventId: signals.window.startEventId,
+      windowEndEventId: signals.window.endEventId,
+      evidenceEventIds: eventIds,
+    });
+    for (const signal of signals.criterionFailures) {
+      if (signal.failures < minimumOccurrences) continue;
+      candidates.push({
+        signalKey: signal.key,
+        target: ".github/agents/agent-os-manager.agent.md",
+        rationale: `The criterion "${signal.criterion}" failed ${signal.failures} of ${signal.total} first Manager reviews (${Math.round(signal.failureRate * 100)}%).`,
+        proposedChange:
+          "Tighten the Manager criteria-drafting and pre-review checklist for this recurring criterion pattern, with explicit evidence requirements before dispatch and handoff.",
+        evidenceEventIds: signal.eventIds,
+        baselineMetric: baseline(
+          "first_review_failure_rate",
+          signal.key,
+          signal.failureRate,
+          signal.total,
+          signal.eventIds,
+        ),
+        score: signal.failureRate * signal.total + 5,
+      });
+    }
+    for (const signal of signals.remediationClusters) {
+      if (signal.count < minimumOccurrences) continue;
+      const reviewCount = Math.max(signals.window.firstReviewCount, 1);
+      candidates.push({
+        signalKey: signal.key,
+        target: ".github/agents/agent-os-manager.agent.md",
+        rationale: `Durable review/remediation history repeated "${signal.label}" ${signal.count} times.`,
+        proposedChange:
+          "Add a narrow prevention check to the relevant Manager/developer/review prompt so this failure is caught before the first review round.",
+        evidenceEventIds: signal.eventIds,
+        baselineMetric: baseline(
+          "remediation_per_review",
+          signal.key,
+          signal.count / reviewCount,
+          reviewCount,
+          signal.eventIds,
+        ),
+        score: signal.count + 4,
+      });
+    }
+    for (const signal of signals.scopeCollisions) {
+      if (signal.count < minimumOccurrences) continue;
+      const taskCount = Math.max(
+        signals.window.completedTaskCount,
+        signals.window.taskCount,
+        1,
+      );
+      candidates.push({
+        signalKey: signal.key,
+        target: "src/store.mjs",
+        rationale: `${signal.count} PR-time scope collision${signal.count === 1 ? "" : "s"} escaped the predicted-scope scheduler for ${signal.label}.`,
+        proposedChange:
+          "Refine the deterministic scope-overlap heuristic using this collision evidence while preserving conservative serialization and path-boundary matching.",
+        evidenceEventIds: signal.eventIds,
+        baselineMetric: baseline(
+          "scope_collisions_per_task",
+          signal.key,
+          signal.count / taskCount,
+          taskCount,
+          signal.eventIds,
+        ),
+        score: signal.count + 6,
+      });
+    }
+    for (const signal of signals.estimateDrift) {
+      if (signal.count < minimumOccurrences) continue;
+      candidates.push({
+        signalKey: signal.key,
+        target: ".github/agents/agent-os-manager.agent.md",
+        rationale: `${signal.projectName} estimates drifted by a mean absolute ${Math.round(signal.meanAbsoluteDrift * 100)}% across ${signal.count} completed tasks.`,
+        proposedChange:
+          "Calibrate the Manager estimate rubric for this project using durable completed-task duration bands; do not rewrite historical estimates.",
+        evidenceEventIds: signal.eventIds,
+        baselineMetric: baseline(
+          "estimate_mean_absolute_drift",
+          signal.key,
+          signal.meanAbsoluteDrift,
+          signal.count,
+          signal.eventIds,
+        ),
+        score: signal.meanAbsoluteDrift * signal.count + 3,
+      });
+    }
+    for (const signal of signals.staleBlockedHotspots) {
+      if (signal.count < minimumOccurrences) continue;
+      const taskCount = Math.max(signals.window.taskCount, 1);
+      candidates.push({
+        signalKey: signal.key,
+        target: ".github/agents/agent-os-manager.agent.md",
+        rationale: `${signal.projectName} recorded ${signal.count} ${signal.reason} blocked/stale events.`,
+        proposedChange:
+          "Add a targeted dispatch or heartbeat guard for this hotspot and require durable recovery evidence before retry.",
+        evidenceEventIds: signal.eventIds,
+        baselineMetric: baseline(
+          "stale_blocked_per_task",
+          signal.key,
+          signal.count / taskCount,
+          taskCount,
+          signal.eventIds,
+        ),
+        score: signal.count + 2,
+      });
+    }
+    return candidates
+      .filter(({ evidenceEventIds }) => evidenceEventIds.length > 0)
+      .map((candidate) => {
+        const evidenceEventIds = candidate.evidenceEventIds.slice(-100);
+        return {
+          ...candidate,
+          evidenceEventIds,
+          baselineMetric: {
+            ...candidate.baselineMetric,
+            evidenceEventIds,
+          },
+        };
+      })
+      .sort(
+        (left, right) =>
+          right.score - left.score || left.signalKey.localeCompare(right.signalKey),
+      );
+  }
+
+  runImprovementRetrospective(input = {}) {
+    const targetProjectId = assertString(
+      input.targetProjectId,
+      "targetProjectId",
+      { max: 160 },
+    );
+    const maxProposals = assertInteger(
+      input.maxProposals ?? 3,
+      "maxProposals",
+      1,
+      MAX_IMPROVEMENT_PROPOSALS,
+    );
+    const minimumOccurrences = assertInteger(
+      input.minimumOccurrences ?? 2,
+      "minimumOccurrences",
+      1,
+      100,
+    );
+    const measureAfterTasks = assertInteger(
+      input.measureAfterTasks ?? 5,
+      "measureAfterTasks",
+      1,
+      100,
+    );
+    const project = this.db
+      .prepare("SELECT id, active FROM projects WHERE id = ?")
+      .get(targetProjectId);
+    assert(
+      project,
+      "project_not_found",
+      `Project ${targetProjectId} was not found.`,
+      404,
+    );
+    assert(
+      project.active === 1,
+      "project_inactive",
+      `Project ${targetProjectId} is inactive.`,
+    );
+    const signals = this.extractImprovementSignals({
+      startEventId: input.startEventId ?? 1,
+      endEventId: input.endEventId ?? null,
+    });
+    const operationDigest = windowDigest({
+      evidenceDigest: signals.window.digest,
+      targetProjectId,
+    });
+    signals.window = {
+      ...signals.window,
+      evidenceDigest: signals.window.digest,
+      digest: operationDigest,
+    };
+    const operationKey = `manager:global:improvement:${operationDigest}`;
+    const proposed = this.withOperation(
+      operationKey,
+      "propose_improvements",
+      (key) => {
+        const candidates = this.buildImprovementCandidates(
+          signals,
+          minimumOccurrences,
+        ).slice(0, maxProposals);
+        const timestamp = nowIso(this.clock);
+        const proposalIds = [];
+        for (const candidate of candidates) {
+          const id = randomUUID();
+          const target = assertImprovementTarget(candidate.target);
+          this.db
+            .prepare(
+              `INSERT INTO improvement_proposals(
+                 id, target_project_id, target, rationale, evidence_event_ids,
+                 proposed_change, baseline_metric, status, window_digest,
+                 signal_key, measure_after_tasks, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'suggested', ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              id,
+              targetProjectId,
+              target,
+              candidate.rationale,
+              JSON.stringify(candidate.evidenceEventIds),
+              candidate.proposedChange,
+              JSON.stringify(candidate.baselineMetric),
+              signals.window.digest,
+              candidate.signalKey,
+              measureAfterTasks,
+              timestamp,
+              timestamp,
+            );
+          const evidenceStatement = this.db.prepare(
+            `INSERT INTO improvement_proposal_evidence(proposal_id, event_id)
+             VALUES (?, ?)`,
+          );
+          for (const eventId of candidate.evidenceEventIds) {
+            evidenceStatement.run(id, eventId);
+          }
+          proposalIds.push(id);
+        }
+        const eventId = this.appendEvent({
+          type: "improvement.proposals_suggested",
+          actor: "manager",
+          operationKey: key,
+          payload: {
+            proposalIds,
+            window: signals.window,
+            maxProposals,
+            minimumOccurrences,
+          },
+        });
+        return {
+          eventId,
+          operationKey: key,
+          window: signals.window,
+          proposals: proposalIds.map((id) => this.getImprovementProposal(id)),
+          signals,
+        };
+      },
+    );
+    const reconciliation = this.reconcileImprovementOutcomes();
+    return { ...proposed, reconciliation };
+  }
+
+  getImprovementProposal(proposalId) {
+    const id = assertString(proposalId, "proposalId", { max: 160 });
+    return mapImprovement(
+      this.db.prepare("SELECT * FROM improvement_proposals WHERE id = ?").get(id),
+    );
+  }
+
+  acceptImprovement(
+    proposalId,
+    { actor = "human", operationKey, expectedVersion },
+  ) {
+    const id = assertString(proposalId, "proposalId", { max: 160 });
+    assertInteger(expectedVersion, "expectedVersion", 1, Number.MAX_SAFE_INTEGER);
+    return this.withOperation(operationKey, "accept_improvement", (key) => {
+      const proposal = this.getImprovementProposal(id);
+      assert(
+        proposal,
+        "improvement_not_found",
+        `Improvement proposal ${id} was not found.`,
+        404,
+      );
+      assert(
+        proposal.status === "suggested",
+        "improvement_transition_not_allowed",
+        "Only suggested improvements can be accepted.",
+        409,
+      );
+      assert(
+        proposal.version === expectedVersion,
+        "version_conflict",
+        `Improvement ${id} changed from version ${expectedVersion} to ${proposal.version}.`,
+        409,
+        { currentVersion: proposal.version },
+      );
+      const project = this.db
+        .prepare("SELECT * FROM projects WHERE id = ? AND active = 1")
+        .get(proposal.target_project_id);
+      assert(
+        project,
+        "project_not_found",
+        "The improvement target project is unavailable.",
+        409,
+      );
+      const target = assertImprovementTarget(proposal.target);
+      const timestamp = nowIso(this.clock);
+      const taskId = randomUUID();
+      const title = `Apply Agent OS improvement: ${proposal.signal_key}`
+        .slice(0, 240);
+      const description = [
+        `Implement accepted Level 4 improvement proposal ${proposal.id}.`,
+        "",
+        `Rationale: ${proposal.rationale}`,
+        "",
+        `Proposed change: ${proposal.proposed_change}`,
+        "",
+        "This task is governed like every other Agent OS task. Do not mutate governance outside this task's reviewed pull request.",
+      ].join("\n");
+      const criteria = [
+        `Update ${target} to implement the accepted proposal without weakening existing human boundaries.`,
+        "Add or update automated evidence for the changed governance behavior and keep all existing verification green.",
+      ];
+      this.db
+        .prepare(
+          `INSERT INTO tasks(
+             id, title, description, estimate_minutes, priority, target_project_id,
+             target_project_name, target_repo, status, scope_json, metadata_json,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, 90, 3, ?, ?, ?, 'suggested', ?, ?, ?, ?)`,
+        )
+        .run(
+          taskId,
+          title,
+          description,
+          project.id,
+          project.name,
+          project.repo,
+          JSON.stringify([target]),
+          JSON.stringify({ improvementProposalId: proposal.id }),
+          timestamp,
+          timestamp,
+        );
+      const criterionStatement = this.db.prepare(
+        `INSERT INTO criteria(id, task_id, position, text, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      criteria.forEach((text, position) =>
+        criterionStatement.run(randomUUID(), taskId, position, text, timestamp, timestamp),
+      );
+      const completedCount = this.db
+        .prepare("SELECT COUNT(*) AS count FROM tasks WHERE status = 'done'")
+        .get().count;
+      const acceptanceSignals = this.extractImprovementSignals({
+        startEventId: proposal.baseline_metric.windowStartEventId ?? 1,
+      });
+      const currentCandidate = this.buildImprovementCandidates(
+        acceptanceSignals,
+        1,
+      ).find(({ signalKey }) => signalKey === proposal.signal_key);
+      const baselineMetric = {
+        ...(currentCandidate?.baselineMetric ?? proposal.baseline_metric),
+        acceptedAt: timestamp,
+      };
+      this.db
+        .prepare(
+          `UPDATE improvement_proposals
+           SET status = 'accepted', accepted_task_id = ?,
+               accepted_completed_count = ?, baseline_metric = ?,
+               accepted_at = ?, version = version + 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          taskId,
+          completedCount,
+          JSON.stringify(baselineMetric),
+          timestamp,
+          timestamp,
+          id,
+        );
+      const taskEventId = this.appendEvent({
+        taskId,
+        type: "task.created",
+        actor,
+        payload: {
+          projectId: project.id,
+          priority: 3,
+          scopes: [target],
+          dependencyIds: [],
+          improvementProposalId: id,
+        },
+      });
+      const eventId = this.appendEvent({
+        type: "improvement.accepted",
+        actor,
+        operationKey: key,
+        payload: {
+          proposalId: id,
+          taskId,
+          baselineMetric,
+          taskEventId,
+        },
+      });
+      this.db
+        .prepare(
+          "UPDATE improvement_proposals SET accepted_event_id = ? WHERE id = ?",
+        )
+        .run(eventId, id);
+      return {
+        eventId,
+        proposal: this.getImprovementProposal(id),
+        task: this.getTask(taskId),
+      };
+    });
+  }
+
+  rejectImprovement(
+    proposalId,
+    reason,
+    { actor = "human", operationKey, expectedVersion },
+  ) {
+    const id = assertString(proposalId, "proposalId", { max: 160 });
+    const rejectionReason = assertString(reason, "reason", { max: 5_000 });
+    assertInteger(expectedVersion, "expectedVersion", 1, Number.MAX_SAFE_INTEGER);
+    return this.withOperation(operationKey, "reject_improvement", (key) => {
+      const proposal = this.getImprovementProposal(id);
+      assert(
+        proposal,
+        "improvement_not_found",
+        `Improvement proposal ${id} was not found.`,
+        404,
+      );
+      assert(
+        proposal.status === "suggested",
+        "improvement_transition_not_allowed",
+        "Only suggested improvements can be rejected directly.",
+        409,
+      );
+      assert(
+        proposal.version === expectedVersion,
+        "version_conflict",
+        "Improvement proposal changed before rejection.",
+        409,
+        { currentVersion: proposal.version },
+      );
+      const timestamp = nowIso(this.clock);
+      this.db
+        .prepare(
+          `UPDATE improvement_proposals
+           SET status = 'rejected', rejected_at = ?, version = version + 1,
+               updated_at = ? WHERE id = ?`,
+        )
+        .run(timestamp, timestamp, id);
+      const eventId = this.appendEvent({
+        type: "improvement.rejected",
+        actor,
+        operationKey: key,
+        payload: { proposalId: id, reason: rejectionReason },
+      });
+      return { eventId, proposal: this.getImprovementProposal(id) };
+    });
+  }
+
+  reconcileImprovementOutcomes() {
+    const proposals = this.db
+      .prepare(
+        `SELECT proposal.id, proposal.status, proposal.version,
+                proposal.accepted_task_id, proposal.accepted_at,
+                task.status AS accepted_task_status
+         FROM improvement_proposals proposal
+         LEFT JOIN tasks task ON task.id = proposal.accepted_task_id
+         WHERE proposal.status IN ('accepted', 'applied')
+         ORDER BY proposal.id`,
+      )
+      .all();
+    const completedCount = this.db
+      .prepare("SELECT COUNT(*) AS count FROM tasks WHERE status = 'done'")
+      .get().count;
+    const digest = windowDigest({ proposals, completedCount });
+    const operationKey = `manager:global:improvement-measure:${digest}`;
+    return this.withOperation(
+      operationKey,
+      "reconcile_improvements",
+      (key) => {
+        const appliedProposalIds = [];
+        const rejectedProposalIds = [];
+        const measurements = [];
+        for (const row of proposals) {
+          const proposal = this.getImprovementProposal(row.id);
+          const task = proposal.accepted_task_id
+            ? this.getTask(proposal.accepted_task_id)
+            : null;
+          const timestamp = nowIso(this.clock);
+          let rejected = false;
+          if (proposal.status === "accepted" && task?.status === "done") {
+            this.db
+              .prepare(
+                `UPDATE improvement_proposals
+                 SET status = 'applied', applied_at = ?, version = version + 1,
+                     updated_at = ? WHERE id = ?`,
+              )
+              .run(timestamp, timestamp, proposal.id);
+            appliedProposalIds.push(proposal.id);
+          } else if (
+            proposal.status === "accepted" &&
+            ["denied", "cancelled"].includes(task?.status)
+          ) {
+            this.db
+              .prepare(
+                `UPDATE improvement_proposals
+                 SET status = 'rejected', rejected_at = ?, version = version + 1,
+                     updated_at = ? WHERE id = ?`,
+              )
+              .run(timestamp, timestamp, proposal.id);
+            rejectedProposalIds.push(proposal.id);
+            rejected = true;
+          }
+          if (
+            !rejected &&
+            proposal.measurement == null &&
+            completedCount - proposal.accepted_completed_count >=
+              proposal.measure_after_tasks
+          ) {
+            const firstPostAcceptanceEvent =
+              proposal.accepted_event_id != null
+                ? proposal.accepted_event_id + 1
+                : this.db
+                    .prepare(
+                      `SELECT COALESCE(MIN(id), 1) AS id
+                       FROM events WHERE created_at > ?`,
+                    )
+                    .get(proposal.accepted_at).id;
+            const postSignals = this.extractImprovementSignals({
+              startEventId: firstPostAcceptanceEvent,
+            });
+            const candidate = this.buildImprovementCandidates(postSignals, 1).find(
+              ({ signalKey }) =>
+                signalKey === proposal.baseline_metric.signalKey,
+            );
+            const completionEvents = this.db
+              .prepare(
+                `SELECT id FROM events
+                 WHERE type = 'task.transitioned'
+                   AND (
+                     (? IS NOT NULL AND id > ?) OR
+                     (? IS NULL AND created_at > ?)
+                   )
+                   AND json_extract(payload_json, '$.to') = 'done'
+                 ORDER BY id LIMIT ?`,
+              )
+              .all(
+                proposal.accepted_event_id,
+                proposal.accepted_event_id,
+                proposal.accepted_event_id,
+                proposal.accepted_at,
+                proposal.measure_after_tasks,
+              )
+              .map(({ id }) => id);
+            const value = candidate?.baselineMetric.value ?? 0;
+            const evidenceEventIds =
+              candidate?.evidenceEventIds.length > 0
+                ? candidate.evidenceEventIds
+                : completionEvents;
+            const improved =
+              proposal.baseline_metric.direction === "increase"
+                ? value > proposal.baseline_metric.value
+                : value < proposal.baseline_metric.value;
+            const measurement = {
+              kind: proposal.baseline_metric.kind,
+              value,
+              baselineValue: proposal.baseline_metric.value,
+              improved,
+              conclusive:
+                completionEvents.length >= proposal.measure_after_tasks,
+              sampleSize:
+                candidate?.baselineMetric.sampleSize ?? completionEvents.length,
+              evidenceEventIds,
+              measuredAfterTasks: completionEvents.length,
+            };
+            this.db
+              .prepare(
+                `UPDATE improvement_proposals
+                 SET measurement = ?, measured_at = ?, version = version + 1,
+                     updated_at = ? WHERE id = ?`,
+              )
+              .run(
+                JSON.stringify(measurement),
+                timestamp,
+                timestamp,
+                proposal.id,
+              );
+            measurements.push({ proposalId: proposal.id, ...measurement });
+          }
+        }
+        const changed =
+          appliedProposalIds.length +
+          rejectedProposalIds.length +
+          measurements.length;
+        const eventId =
+          changed === 0
+            ? null
+            : this.appendEvent({
+                type: "improvement.outcomes_reconciled",
+                actor: "manager",
+                operationKey: key,
+                payload: {
+                  appliedProposalIds,
+                  rejectedProposalIds,
+                  measurements,
+                },
+              });
+        return {
+          eventId,
+          operationKey: key,
+          appliedProposalIds,
+          rejectedProposalIds,
+          measurements,
+        };
+      },
+    );
+  }
+
   getTask(taskId) {
     const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId);
     if (!row) return null;
@@ -3455,7 +4406,7 @@ export class AgentOSStore {
             [["payload_json", "payload"]],
           );
     return {
-      schemaVersion: 6,
+      schemaVersion: 7,
       generatedAt: nowIso(this.clock),
       preferences: {
         theme: this.getThemePreference(),
@@ -3463,6 +4414,20 @@ export class AgentOSStore {
       },
       projects,
       tasks,
+      improvements: this.db
+        .prepare(
+          `SELECT * FROM improvement_proposals
+           ORDER BY
+             CASE status
+               WHEN 'suggested' THEN 0
+               WHEN 'accepted' THEN 1
+               WHEN 'applied' THEN 2
+               ELSE 3
+             END,
+             created_at DESC`,
+        )
+        .all()
+        .map(mapImprovement),
       dispatchPlan: this.planDispatch(),
       pendingFeedback: this.db
         .prepare(

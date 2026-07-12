@@ -154,14 +154,59 @@ try {
   assert.equal(snapshot.projects.length, 2);
   assert.equal(snapshot.tasks.every((task) => task.status === "done"), true);
   assert.equal(snapshot.events.length > 20, true);
+  store.appendEvent({
+    taskId: web.id,
+    type: "scope.collision_detected",
+    actor: "manager",
+    payload: {
+      scopeCollision: true,
+      files: ["src/settings/shared.mjs"],
+      predictedOverlap: false,
+    },
+  });
+  const retrospective = store.runImprovementRetrospective({
+    targetProjectId: "web",
+    minimumOccurrences: 1,
+    maxProposals: 3,
+    measureAfterTasks: 2,
+  });
+  const repeatedRetrospective = store.runImprovementRetrospective({
+    targetProjectId: "web",
+    minimumOccurrences: 1,
+    maxProposals: 3,
+    measureAfterTasks: 2,
+  });
+  assert.equal(retrospective.proposals.length > 0, true);
+  assert.equal(repeatedRetrospective.idempotent, true);
+  const accepted = store.acceptImprovement(retrospective.proposals[0].id, {
+    actor: "human",
+    operationKey: "simulation:improvement:accept",
+    expectedVersion: retrospective.proposals[0].version,
+  });
+  assert.equal(accepted.task.status, "suggested");
+  if (retrospective.proposals[1]) {
+    const rejected = store.rejectImprovement(
+      retrospective.proposals[1].id,
+      "Simulation exercises the explicit rejection boundary.",
+      {
+        actor: "human",
+        operationKey: "simulation:improvement:reject",
+        expectedVersion: retrospective.proposals[1].version,
+      },
+    );
+    assert.equal(rejected.proposal.status, "rejected");
+  }
+  const finalSnapshot = store.getSnapshot({ auditLimit: 1_000 });
   process.stdout.write(
     `${JSON.stringify({
-      projects: snapshot.projects.length,
-      tasks: snapshot.tasks.length,
-      completed: snapshot.tasks.filter((task) => task.status === "done").length,
+      projects: finalSnapshot.projects.length,
+      tasks: finalSnapshot.tasks.length,
+      completed: finalSnapshot.tasks.filter((task) => task.status === "done").length,
       initialConcurrentDispatches: firstPlan.ready.length,
       dependencyReleased: secondPlan.ready[0].taskId,
-      auditEvents: snapshot.events.length,
+      improvementProposals: finalSnapshot.improvements.length,
+      governedImprovementTask: accepted.task.id,
+      auditEvents: finalSnapshot.events.length,
     })}\n`,
   );
 } finally {
