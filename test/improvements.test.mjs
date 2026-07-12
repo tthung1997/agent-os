@@ -369,3 +369,66 @@ test("frequency measurements compare normalized rates across equal task windows"
     context.store.close();
   }
 });
+
+test("cancelled and denied governed tasks reject accepted proposals after cached no-op reconciliation", () => {
+  for (const terminalStatus of ["cancelled", "denied"]) {
+    const context = setup();
+    try {
+      const evidenceTask = createTask(
+        context.store,
+        `outcome-${terminalStatus}`,
+      );
+      context.store.appendEvent({
+        taskId: evidenceTask.id,
+        type: "scope.collision_detected",
+        actor: "manager",
+        payload: {
+          scopeCollision: true,
+          files: [`src/outcome-${terminalStatus}.mjs`],
+        },
+      });
+      const retrospective = context.store.runImprovementRetrospective({
+        targetProjectId: "project-a",
+        minimumOccurrences: 1,
+        maxProposals: 1,
+      });
+      const accepted = context.store.acceptImprovement(
+        retrospective.proposals[0].id,
+        {
+          operationKey: `improvements:outcome:${terminalStatus}:accept`,
+          expectedVersion: retrospective.proposals[0].version,
+        },
+      );
+      const pendingReconcile = context.store.reconcileImprovementOutcomes();
+      assert.equal(pendingReconcile.idempotent, false);
+      assert.equal(
+        context.store.getImprovementProposal(accepted.proposal.id).status,
+        "accepted",
+      );
+
+      context.store.transitionTask(accepted.task.id, terminalStatus, {
+        actor: "human",
+        operationKey: `improvements:outcome:${terminalStatus}:task`,
+        expectedVersion: accepted.task.version,
+        reason: `fixture_${terminalStatus}`,
+      });
+      const terminalReconcile = context.store.reconcileImprovementOutcomes();
+      assert.deepEqual(terminalReconcile.rejectedProposalIds, [
+        accepted.proposal.id,
+      ]);
+      assert.equal(
+        context.store.getImprovementProposal(accepted.proposal.id).status,
+        "rejected",
+      );
+
+      const repeated = context.store.reconcileImprovementOutcomes();
+      assert.deepEqual(repeated.rejectedProposalIds, []);
+      assert.equal(
+        context.store.getImprovementProposal(accepted.proposal.id).status,
+        "rejected",
+      );
+    } finally {
+      context.store.close();
+    }
+  }
+});

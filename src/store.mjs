@@ -4138,10 +4138,13 @@ export class AgentOSStore {
   reconcileImprovementOutcomes() {
     const proposals = this.db
       .prepare(
-        `SELECT id, status, version, accepted_task_id, accepted_at
-         FROM improvement_proposals
-         WHERE status IN ('accepted', 'applied')
-         ORDER BY id`,
+        `SELECT proposal.id, proposal.status, proposal.version,
+                proposal.accepted_task_id, proposal.accepted_at,
+                task.status AS accepted_task_status
+         FROM improvement_proposals proposal
+         LEFT JOIN tasks task ON task.id = proposal.accepted_task_id
+         WHERE proposal.status IN ('accepted', 'applied')
+         ORDER BY proposal.id`,
       )
       .all();
     const completedCount = this.db
