@@ -723,7 +723,7 @@ function render() {
     ${
       activeView === "tasks"
         ? `<div class="workspace">
-      <section class="board" aria-label="Task board">
+      <section class="board" aria-label="Task board" tabindex="0">
         <div class="filters">
           <label>Project<select id="project-filter"><option value="all">All projects</option>${projectOptions(filters.project)}</select></label>
           <label>Dispatch state<select disabled><option>${state.dispatchPlan.ready.length} ready · ${state.dispatchPlan.waiting.length} waiting</option></select></label>
@@ -760,7 +760,7 @@ function render() {
           >›</button>
         </div>
       </div>
-      <aside class="inspector" aria-label="Task details">${inspectorMarkup()}</aside>
+      <aside class="inspector" aria-label="Task details" tabindex="0">${inspectorMarkup()}</aside>
     </div>`
         : improvementsMarkup()
     }
