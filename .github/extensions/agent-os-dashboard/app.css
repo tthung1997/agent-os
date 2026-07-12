@@ -361,6 +361,39 @@ a {
   padding: 14px 16px 28px;
 }
 
+@media (min-width: 821px) {
+  body:has(.workspace) {
+    overflow: hidden;
+  }
+
+  .app-shell:has(> .workspace) {
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .workspace {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .board,
+  .inspector {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+  }
+
+  .board:focus-visible,
+  .inspector:focus-visible {
+    outline-offset: -2px;
+  }
+}
+
 .splitter {
   position: relative;
   z-index: 2;
