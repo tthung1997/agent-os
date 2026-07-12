@@ -173,7 +173,7 @@ test("v4 migration backfills canonical session ownership", () => {
     try {
       const task = store.getTask("legacy-v4");
       assert.equal(task.canonical_session_id, "legacy-v4:session");
-      assert.equal(store.getSnapshot().schemaVersion, 6);
+      assert.equal(store.getSnapshot().schemaVersion, 7);
     } finally {
       store.close();
     }
@@ -206,7 +206,7 @@ test("v1 core schema upgrades through every migration", () => {
     const store = new AgentOSStore({ dbPath });
     try {
       const task = store.getTask("legacy-v1");
-      assert.equal(store.getSnapshot().schemaVersion, 6);
+      assert.equal(store.getSnapshot().schemaVersion, 7);
       assert.equal(task.remediation_generation, 0);
       assert.equal(task.canonical_session_id, "legacy-v1:session");
       assert.equal(task.sessions[0].last_ready_generation, -1);

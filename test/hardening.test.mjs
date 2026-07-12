@@ -1695,7 +1695,7 @@ test("theme preference persists across store restarts and is idempotent", () => 
     store = new AgentOSStore({ dbPath });
     assert.equal(store.getThemePreference(), "dark");
     assert.equal(store.getSplitPreference(), 63.3);
-    assert.equal(store.getSnapshot().schemaVersion, 6);
+    assert.equal(store.getSnapshot().schemaVersion, 7);
   } finally {
     store.close();
     rmSync(directory, { recursive: true, force: true });

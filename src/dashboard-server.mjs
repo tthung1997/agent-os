@@ -154,6 +154,18 @@ export function dispatchDashboardAction(store, body) {
         operationKey,
         expectedVersion: input.expectedVersion,
       });
+    case "accept_improvement":
+      return store.acceptImprovement(input.proposalId, {
+        actor: "human",
+        operationKey,
+        expectedVersion: input.expectedVersion,
+      });
+    case "reject_improvement":
+      return store.rejectImprovement(input.proposalId, input.reason, {
+        actor: "human",
+        operationKey,
+        expectedVersion: input.expectedVersion,
+      });
     case "retry_task":
       return store.retryTask(input.taskId, {
         actor: "human",

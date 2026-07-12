@@ -47,6 +47,7 @@ let editing = false;
 let pending = false;
 let message = null;
 let filters = { query: "", project: "all" };
+let activeView = "tasks";
 
 applySplit(
   Number(
@@ -211,7 +212,11 @@ async function mutate(action, input = {}) {
           ? "Theme preference saved."
           : action === "set_split"
             ? "Layout preference saved."
-          : "Saved. Manager wake-up requested.",
+          : action === "accept_improvement"
+             ? "Improvement accepted. A governed suggested task was created."
+             : action === "reject_improvement"
+               ? "Improvement proposal rejected."
+               : "Saved. Manager wake-up requested.",
     };
     await fetchState();
     return body;
@@ -261,6 +266,128 @@ function summaryMarkup() {
     <span class="summary-ready"><strong>${state.dispatchPlan.ready.length}</strong> dispatchable</span>
     <span>Updated ${escapeHtml(formatDate(state.generatedAt))}</span>
   </div>`;
+}
+
+function improvementSummaryMarkup() {
+  const suggested = state.improvements.filter(
+    (proposal) => proposal.status === "suggested",
+  ).length;
+  const accepted = state.improvements.filter(
+    (proposal) => proposal.status === "accepted",
+  ).length;
+  const measured = state.improvements.filter(
+    (proposal) => proposal.measurement != null,
+  ).length;
+  return `<div class="summary" aria-label="Improvement summary">
+    <span class="summary-review"><strong>${suggested}</strong> awaiting decision</span>
+    <span class="summary-running"><strong>${accepted}</strong> governed tasks open</span>
+    <span class="summary-ready"><strong>${measured}</strong> measured</span>
+    <span>Updated ${escapeHtml(formatDate(state.generatedAt))}</span>
+  </div>`;
+}
+
+function formatMetric(metric) {
+  if (!metric) return "Not recorded";
+  const percentKinds = new Set([
+    "first_review_failure_rate",
+    "estimate_mean_absolute_drift",
+  ]);
+  const perUnitLabels = {
+    remediation_per_review: "per first review",
+    scope_collisions_per_task: "per task",
+    stale_blocked_per_task: "per task",
+  };
+  if (perUnitLabels[metric.kind]) {
+    return `${Number(metric.value).toFixed(2)} ${perUnitLabels[metric.kind]} across ${metric.sampleSize ?? 0} observations`;
+  }
+  const value = percentKinds.has(metric.kind)
+    ? `${Math.round(metric.value * 100)}%`
+    : String(metric.value);
+  return `${value} across ${metric.sampleSize ?? 0} observations`;
+}
+
+function improvementEvidenceMarkup(proposal) {
+  return proposal.evidence_event_ids
+    .map((eventId) => {
+      const event = state.events.find((candidate) => candidate.id === eventId);
+      return `<li>
+        <span class="evidence-check" aria-hidden="true">✓</span>
+        <span><code>event ${eventId}</code> · ${escapeHtml(event?.type ?? "durable audit evidence")}${event?.created_at ? ` · ${escapeHtml(formatDate(event.created_at))}` : ""}</span>
+      </li>`;
+    })
+    .join("");
+}
+
+function improvementsMarkup() {
+  if (state.improvements.length === 0) {
+    return `<section class="improvements-view" aria-labelledby="improvements-heading">
+      <div class="empty">
+        <div>
+          <h2 id="improvements-heading">No improvement proposals</h2>
+          <p>The Manager retrospective creates proposals only when recurring durable audit or review evidence crosses its threshold.</p>
+        </div>
+      </div>
+    </section>`;
+  }
+  return `<section class="improvements-view" aria-labelledby="improvements-heading">
+    <header class="improvements-header">
+      <div>
+        <h2 id="improvements-heading">Level 4 improvements</h2>
+        <p>Advisory proposals from durable history. Acceptance creates a normal suggested task; it never edits governance directly.</p>
+      </div>
+    </header>
+    ${message ? `<div class="notice ${message.type === "error" ? "error" : ""}" role="${message.type === "error" ? "alert" : "status"}">${escapeHtml(message.text)}</div>` : ""}
+    <ol class="improvement-list">
+      ${state.improvements
+        .map((proposal) => {
+          const linkedTask = state.tasks.find(
+            (task) => task.id === proposal.accepted_task_id,
+          );
+          return `<li>
+            <article class="improvement-row">
+              <header class="improvement-row-header">
+                <div>
+                  <h3>${escapeHtml(proposal.target)}</h3>
+                  <p class="task-meta mono">${escapeHtml(proposal.signal_key)} · v${proposal.version}</p>
+                </div>
+                <span class="improvement-status improvement-${escapeHtml(proposal.status)}">${escapeHtml(proposal.status)}</span>
+              </header>
+              <p class="description">${escapeHtml(proposal.rationale)}</p>
+              <div class="improvement-change">
+                <strong>Proposed governance change</strong>
+                <p>${escapeHtml(proposal.proposed_change)}</p>
+              </div>
+              <h4>Evidence checklist</h4>
+              <ul class="evidence-list">${improvementEvidenceMarkup(proposal)}</ul>
+              <dl class="metric-list">
+                <div><dt>Baseline at acceptance</dt><dd>${escapeHtml(formatMetric(proposal.baseline_metric))}</dd></div>
+                <div><dt>Measurement gate</dt><dd>${proposal.measure_after_tasks} subsequent completed task${proposal.measure_after_tasks === 1 ? "" : "s"}</dd></div>
+                <div><dt>Measured outcome</dt><dd>${
+                  proposal.measurement
+                    ? `${proposal.measurement.improved ? "Improved" : "Not improved"} · ${escapeHtml(formatMetric(proposal.measurement))} · ${proposal.measurement.conclusive ? "conclusive" : "insufficient evidence"}`
+                    : "Not yet eligible"
+                }</dd></div>
+              </dl>
+              ${linkedTask ? `<p class="linked-task">Governed task: <button type="button" class="link-button" data-command="open-linked-task" data-task-id="${escapeHtml(linkedTask.id)}">${escapeHtml(linkedTask.title)}</button> · ${escapeHtml(STATUS[linkedTask.status]?.[0] ?? linkedTask.status)}</p>` : ""}
+              ${
+                proposal.status === "suggested"
+                  ? `<div class="improvement-actions">
+                    <button type="button" class="button-primary" data-command="accept-improvement" data-proposal-id="${escapeHtml(proposal.id)}">Accept and draft task</button>
+                    <form class="reject-improvement-form" data-proposal-id="${escapeHtml(proposal.id)}" data-version="${proposal.version}">
+                      <label>Rejection reason
+                        <input name="reason" maxlength="5000" required placeholder="Why this proposal should not change governance">
+                      </label>
+                      <button type="submit" class="button-danger">Reject proposal</button>
+                    </form>
+                  </div>`
+                  : ""
+              }
+            </article>
+          </li>`;
+        })
+        .join("")}
+    </ol>
+  </section>`;
 }
 
 function taskRow(task) {
@@ -563,10 +690,17 @@ function render() {
     app.innerHTML = `<main class="app-shell"><div class="topbar"><div class="brand"><h1>Agent OS</h1><p>Operational task control</p></div></div><div class="board" aria-label="Loading tasks">${'<div class="skeleton"></div>'.repeat(5)}</div></main>`;
     return;
   }
+  const suggestedImprovements = state.improvements.filter(
+    (proposal) => proposal.status === "suggested",
+  ).length;
   app.innerHTML = `<main class="app-shell">
     <header class="topbar">
       <div class="brand"><h1>Agent OS</h1><p>Operational task control</p></div>
-      <label class="search"><span class="sr-only">Search tasks</span><input id="task-search" type="search" placeholder="Search tasks" value="${escapeHtml(filters.query)}"></label>
+      <nav class="view-tabs" aria-label="Agent OS views">
+        <button type="button" data-command="switch-view" data-view="tasks" aria-current="${activeView === "tasks" ? "page" : "false"}">Tasks</button>
+        <button type="button" data-command="switch-view" data-view="improvements" aria-current="${activeView === "improvements" ? "page" : "false"}">Improvements${suggestedImprovements ? ` <span>${suggestedImprovements}</span>` : ""}</button>
+      </nav>
+      ${activeView === "tasks" ? `<label class="search"><span class="sr-only">Search tasks</span><input id="task-search" type="search" placeholder="Search tasks" value="${escapeHtml(filters.query)}"></label>` : '<div class="topbar-spacer"></div>'}
       <label class="theme-control">Theme
         <select id="theme-select" aria-label="Color theme">
           ${[
@@ -583,10 +717,12 @@ function render() {
       </label>
       <button type="button" data-command="refresh-projects" ${pending ? "disabled" : ""}>Refresh projects</button>
       <button type="button" data-command="restart-manager" ${pending ? "disabled" : ""}>Restart manager</button>
-      <button type="button" class="button-primary" data-command="new-task" ${pending || !state.projects.some((project) => project.active) ? "disabled" : ""}>Add task</button>
+      ${activeView === "tasks" ? `<button type="button" class="button-primary" data-command="new-task" ${pending || !state.projects.some((project) => project.active) ? "disabled" : ""}>Add task</button>` : ""}
     </header>
-    ${summaryMarkup()}
-    <div class="workspace">
+    ${activeView === "tasks" ? summaryMarkup() : improvementSummaryMarkup()}
+    ${
+      activeView === "tasks"
+        ? `<div class="workspace">
       <section class="board" aria-label="Task board">
         <div class="filters">
           <label>Project<select id="project-filter"><option value="all">All projects</option>${projectOptions(filters.project)}</select></label>
@@ -625,7 +761,9 @@ function render() {
         </div>
       </div>
       <aside class="inspector" aria-label="Task details">${inspectorMarkup()}</aside>
-    </div>
+    </div>`
+        : improvementsMarkup()
+    }
     <div class="sr-only" aria-live="polite">${escapeHtml(message?.text ?? "")}</div>
   </main>`;
   app.setAttribute("aria-busy", String(pending));
@@ -636,7 +774,25 @@ app.addEventListener("click", async (event) => {
   if (!button || pending) return;
   const command = button.dataset.command;
   const task = state.tasks.find((candidate) => candidate.id === selectedId);
-  if (command === "select") {
+  if (command === "switch-view") {
+    activeView = button.dataset.view;
+    message = null;
+    render();
+  } else if (command === "open-linked-task") {
+    activeView = "tasks";
+    selectedId = button.dataset.taskId;
+    editing = false;
+    message = null;
+    render();
+  } else if (command === "accept-improvement") {
+    const proposal = state.improvements.find(
+      (candidate) => candidate.id === button.dataset.proposalId,
+    );
+    await mutate("accept_improvement", {
+      proposalId: proposal.id,
+      expectedVersion: proposal.version,
+    });
+  } else if (command === "select") {
     selectedId = button.dataset.taskId;
     editing = false;
     message = null;
@@ -896,6 +1052,13 @@ app.addEventListener("submit", async (event) => {
       expectedVersion: task.version,
       justification: data.get("justification"),
     });
+  } else if (form.classList.contains("reject-improvement-form")) {
+    const data = new FormData(form);
+    await mutate("reject_improvement", {
+      proposalId: form.dataset.proposalId,
+      expectedVersion: Number(form.dataset.version),
+      reason: data.get("reason"),
+    });
   }
 });
 
@@ -905,6 +1068,7 @@ fetchState().catch((error) => {
   state = {
     projects: [],
     tasks: [],
+    improvements: [],
     events: [],
     preferences: { theme: "system", splitPercent: DEFAULT_SPLIT },
     dispatchPlan: { ready: [], waiting: [] },

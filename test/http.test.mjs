@@ -160,6 +160,66 @@ test("dashboard API enforces token, origin, validation, persistence, and wake-up
     assert.equal(wakes.length, 1);
     assert.equal(wakes[0].action, "create_task");
 
+    for (const file of ["src/shared-a.mjs", "src/shared-b.mjs"]) {
+      store.appendEvent({
+        taskId: body.task.id,
+        type: "scope.collision_detected",
+        actor: "manager",
+        payload: { scopeCollision: true, files: [file] },
+      });
+    }
+    const retrospective = store.runImprovementRetrospective({
+      targetProjectId: "project-a",
+      minimumOccurrences: 1,
+      maxProposals: 2,
+    });
+    const [acceptedProposal, rejectedProposal] = retrospective.proposals;
+    const accepted = await fetch(`${dashboard.url}api/actions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-OS-Token": "test-token",
+        Origin: dashboard.url.slice(0, -1),
+      },
+      body: JSON.stringify({
+        action: "accept_improvement",
+        operationKey: "http:accept:improvement",
+        input: {
+          proposalId: acceptedProposal.id,
+          expectedVersion: acceptedProposal.version,
+        },
+      }),
+    });
+    assert.equal(accepted.status, 200);
+    const acceptedBody = await accepted.json();
+    assert.equal(acceptedBody.proposal.status, "accepted");
+    assert.equal(acceptedBody.task.status, "suggested");
+    assert.equal(wakes.at(-1).action, "accept_improvement");
+
+    const improvementRejectResponse = await fetch(`${dashboard.url}api/actions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agent-OS-Token": "test-token",
+        Origin: dashboard.url.slice(0, -1),
+      },
+      body: JSON.stringify({
+        action: "reject_improvement",
+        operationKey: "http:reject:improvement",
+        input: {
+          proposalId: rejectedProposal.id,
+          expectedVersion: rejectedProposal.version,
+          reason: "Not enough durable impact.",
+        },
+      }),
+    });
+    assert.equal(improvementRejectResponse.status, 200);
+    assert.equal(
+      (await improvementRejectResponse.json()).proposal.status,
+      "rejected",
+    );
+    assert.equal(wakes.at(-1).action, "reject_improvement");
+
     const invalidJson = await fetch(`${dashboard.url}api/actions`, {
       method: "POST",
       headers: {

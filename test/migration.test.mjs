@@ -149,3 +149,72 @@ test("v3 migration backfills pending remediation generations conservatively", ()
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("v7 improvement migration enforces proposal JSON and terminal states", () => {
+  const directory = mkdtempSync(join(tmpdir(), "agent-os-v7-migration-"));
+  const dbPath = join(directory, "state.sqlite");
+  const store = new AgentOSStore({ dbPath });
+  try {
+    store.syncProjects(
+      [{ id: "project-v7", name: "V7 project", repo: "example/v7" }],
+      { operationKey: "migration:v7:projects" },
+    );
+    const columns = store.db
+      .prepare("PRAGMA table_info(improvement_proposals)")
+      .all()
+      .map(({ name }) => name);
+    for (const required of [
+      "id",
+      "target",
+      "rationale",
+      "evidence_event_ids",
+      "proposed_change",
+      "baseline_metric",
+      "status",
+      "version",
+      "created_at",
+      "updated_at",
+    ]) {
+      assert.equal(columns.includes(required), true, `missing ${required}`);
+    }
+    assert.throws(() =>
+      store.db
+        .prepare(
+          `INSERT INTO improvement_proposals(
+             id, target_project_id, target, rationale, evidence_event_ids,
+             proposed_change, baseline_metric, status, window_digest,
+             signal_key, created_at, updated_at
+           ) VALUES (
+             'invalid-json', 'project-v7', 'src/store.mjs', 'Reason', 'not-json',
+             'Change', '{"kind":"frequency","value":1,"direction":"decrease"}',
+             'suggested', 'window-a', 'signal-a', 'now', 'now'
+           )`,
+        )
+        .run(),
+    );
+    assert.throws(() =>
+      store.db
+        .prepare(
+          `INSERT INTO improvement_proposals(
+             id, target_project_id, target, rationale, evidence_event_ids,
+             proposed_change, baseline_metric, status, window_digest,
+             signal_key, created_at, updated_at
+           ) VALUES (
+             'invalid-status', 'project-v7', 'src/store.mjs', 'Reason', '[1]',
+             'Change', '{"kind":"frequency","value":1,"direction":"decrease"}',
+             'done', 'window-b', 'signal-b', 'now', 'now'
+           )`,
+        )
+        .run(),
+    );
+    assert.equal(
+      store.db
+        .prepare("SELECT 1 FROM schema_migrations WHERE version = 7")
+        .get() != null,
+      true,
+    );
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
